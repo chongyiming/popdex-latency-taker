@@ -1,0 +1,21 @@
+# systemd unit for 24-hour (or longer) recording. Edit User and the two paths, then:
+#   sudo cp deploy/popdex-record.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now popdex-record
+#   journalctl -u popdex-record -f
+[Unit]
+Description=PopDEX latency taker - market data recorder (read-only, no keys)
+After=network-online.target chronyd.service chrony.service
+Wants=network-online.target
+
+[Service]
+User=ec2-user
+WorkingDirectory=/home/ec2-user/popdex-latency-taker
+ExecStart=/home/ec2-user/popdex-latency-taker/.venv/bin/python -m popdex_taker record
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

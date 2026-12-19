@@ -1,0 +1,4 @@
+# Python 3.11 or newer (tested locally on 3.14.2; Python 3.12 is recommended on AWS).
+websockets==16.0
+PyYAML==6.0.3
+uvloop==0.22.1 ; sys_platform != "win32"

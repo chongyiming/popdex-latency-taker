@@ -1,0 +1,18 @@
+# Recorded market data and reports
+data/
+reports/
+
+# Secrets and personal settings: never commit these
+.env
+*.key
+*.pem
+secrets/
+config/local*.yaml
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# macOS
+.DS_Store

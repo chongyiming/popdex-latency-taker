@@ -1,0 +1,72 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from popdex_taker.config import Config, ConfigError, load_config
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def write_yaml(text: str) -> Path:
+    handle = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8")
+    handle.write(text)
+    handle.close()
+    return Path(handle.name)
+
+
+class ConfigTest(unittest.TestCase):
+    def test_example_config_loads_with_the_spec_defaults(self):
+        cfg = load_config(ROOT / "config" / "example.yaml")
+        self.assertEqual(cfg.endpoints.binance_ws, "wss://fstream.binance.com/public/stream")
+        self.assertEqual(cfg.endpoints.popdex_chain_id, 2184)
+        self.assertEqual(cfg.strategy.symbols, ["BTCUSDT", "ETHUSDT"])
+        self.assertEqual(cfg.strategy.threshold_bp, 10.0)
+        self.assertEqual(cfg.strategy.ratio_min_samples, 120)
+        self.assertEqual(cfg.exits.exit_mode, "taker")
+        self.assertFalse(cfg.live.enabled)
+        # limits default to 2x and 3x the order size
+        self.assertEqual(cfg.risk.pos_limit_usd, 400.0)
+        self.assertEqual(cfg.risk.gross_limit_usd, 600.0)
+
+    def test_example_matches_the_built_in_defaults(self):
+        self.assertEqual(load_config(ROOT / "config" / "example.yaml"), Config())
+
+    def test_no_file_gives_defaults(self):
+        self.assertEqual(load_config(None), Config())
+
+    def test_unknown_key_is_rejected(self):
+        with self.assertRaisesRegex(ConfigError, "unknown key"):
+            load_config(write_yaml("strategy:\n  treshold_bp: 12\n"))
+
+    def test_wrong_type_is_rejected(self):
+        with self.assertRaisesRegex(ConfigError, "strategy.threshold_bp"):
+            load_config(write_yaml("strategy:\n  threshold_bp: ten\n"))
+        with self.assertRaisesRegex(ConfigError, "live.enabled"):
+            load_config(write_yaml("live:\n  enabled: 1\n"))
+
+    def test_impossible_settings_are_rejected(self):
+        with self.assertRaisesRegex(ConfigError, "exit_mode"):
+            load_config(write_yaml("exits:\n  exit_mode: maker\n"))
+        with self.assertRaisesRegex(ConfigError, "max_pos_notional_usd"):
+            load_config(write_yaml("risk:\n  order_notional_usd: 500\n  max_pos_notional_usd: 100\n"))
+        with self.assertRaisesRegex(ConfigError, "popdex_topics"):
+            load_config(write_yaml("record:\n  popdex_topics: [books1, orderbook]\n"))
+
+    def test_live_needs_a_daily_loss_limit(self):
+        with self.assertRaisesRegex(ConfigError, "daily_loss_limit_usd"):
+            load_config(write_yaml("live:\n  enabled: true\n"))
+        cfg = load_config(write_yaml("live:\n  enabled: true\nrisk:\n  daily_loss_limit_usd: 50\n"))
+        self.assertTrue(cfg.live.enabled)
+
+    def test_per_symbol_threshold_and_symbol_map(self):
+        cfg = load_config(write_yaml(
+            "strategy:\n  threshold_bp_by_symbol: {ETHUSDT: 12}\nsymbol_map: {kPEPEUSDT: 1000PEPEUSDT}\n"
+        ))
+        self.assertEqual(cfg.strategy.threshold_for("ETHUSDT"), 12.0)
+        self.assertEqual(cfg.strategy.threshold_for("BTCUSDT"), 10.0)
+        self.assertEqual(cfg.binance_symbol("kPEPEUSDT"), "1000PEPEUSDT")
+        self.assertEqual(cfg.binance_symbol("BTCUSDT"), "BTCUSDT")
+
+
+if __name__ == "__main__":
+    unittest.main()

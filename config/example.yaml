@@ -1,0 +1,78 @@
+# PopDEX 延迟吃单程序的配置：所有可调的数都在这里（对应 PROMPT.md 第 10 节）。
+# 要改的话，复制一份叫 config/local.yaml 再改（local*.yaml 不会进 git），运行时加 --config config/local.yaml。
+
+use_uvloop: true              # Linux/macOS 上用 uvloop，事件循环更快
+
+endpoints:
+  # 币安 2026-03 起按数据类型分路径：bookTicker 等高频行情在 /public；旧地址只剩部分数据，官方要求迁移
+  binance_ws: wss://fstream.binance.com/public/stream
+  binance_rest: https://fapi.binance.com   # 测速时读币安服务器时间，估算时钟偏差
+  popdex_ws: wss://ws.popdex.xyz/v1/ws/public
+  popdex_rest: https://api.popdex.xyz
+  popdex_rpc: https://api.popdex.xyz/api/v1/web3/rpc
+  popdex_chain_id: 2184
+  use_system_proxy: false     # 不走系统代理，测到的才是真实延迟
+
+# PopDEX 品种名 → 币安品种名；同名的不用写
+symbol_map: {}
+
+# ---- M1：录数据 ----
+record:
+  symbols: [BTCUSDT, ETHUSDT, SOLUSDT, XRPUSDT, HYPEUSDT, ZECUSDT]   # 多录几个，回测时再决定做哪些
+  popdex_topics: [books1, books5, publicTrade]
+  data_dir: data
+  gzip_level: 5
+  flush_interval_s: 1.0       # 每秒落盘一次，程序崩溃最多丢 1 秒
+  stats_interval_s: 60        # 每 60 秒打印一行统计
+
+# ---- M2 起用到：策略（PROMPT.md 第 3 节）----
+strategy:
+  symbols: [BTCUSDT, ETHUSDT] # v1 只交易这两个
+  ratio_window_s: 120         # 价差比例窗口
+  ratio_sample_ms: 250        # 采样间隔
+  ratio_min_samples: 120      # 至少 30 秒数据才交易
+  threshold_bp: 10            # 出手门槛 0.10%
+  threshold_bp_by_symbol: {}  # 单独调某个品种，例如 {ETHUSDT: 12}
+  require_new_signal: true    # 信号必须是这次币安更新新造成的
+  max_feed_lag_ms: 100        # 币安消息最大延迟
+  max_bn_gap_ms: 500          # 相邻两条币安报价最大间隔
+  feed_silence_ms: 1000       # 任何一路行情超过这么久没消息就暂停
+  reconnect_warmup_s: 10      # 重连后等待
+  min_stale_notional_usd: 300 # 旧报价最小金额
+  max_resends: 1              # 下一区块补发次数
+
+# ---- M2 起用到：平仓（PROMPT.md 第 3.7 节）----
+exits:
+  exit_mode: taker            # taker 或 maker_then_taker
+  hold_ms: 2000               # 正常持仓时间
+  hold_max_ms: 10000          # 最长持仓
+  stop_bp: 25                 # 止损 0.25%
+  exit_slip_bp: 5             # 平仓允许滑点 0.05%
+  maker_wait_ms: 1500         # 挂单平仓等待
+  exit_retry_max: 5           # 连续平不掉的次数上限
+  exit_give_up_s: 15          # 超过这么久平不掉就报警并全平
+
+# ---- M3 起用到：风控（PROMPT.md 第 4 节）----
+risk:
+  order_notional_usd: 200     # 每笔金额：阶段 A 200 / B 1000 / C 最多 10000，由你改
+  max_pos_notional_usd: null  # 不填 = 每笔上限 × 2（补发可能两笔都成交）
+  max_gross_notional_usd: null # 不填 = 每笔上限 × 3（所有品种合计）
+  leverage: 3
+  daily_loss_limit_usd: null  # 开 live 前必须填
+  markout_guard_n: 30         # 自动关品种看最近几笔
+  markout_horizon_s: 5
+  reject_limit: 10            # 60 秒内被拒超过这么多次就暂停
+  reject_window_s: 60
+  write_quota_reserve: 2000   # 写入额度低于这个就只平仓
+  max_entries_per_min: 30
+  reconcile_s: 5              # 对账间隔
+  max_ip_weight_used: 900     # REST/RPC 权重（60 秒上限 1200）超过这个就放慢
+
+# ---- 手续费（VIP0；等级变了就改）----
+fees:
+  taker_bp: 3.2
+  maker_bp: 1.0
+
+# ---- 实盘开关：只能由你自己改成 true ----
+live:
+  enabled: false

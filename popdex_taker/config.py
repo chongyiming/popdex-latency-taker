@@ -1,0 +1,224 @@
+"""Configuration: every tunable number lives in one YAML file (see config/example.yaml).
+
+Unknown keys and values of the wrong kind are rejected, so a typo cannot silently fall
+back to a default.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import types
+import typing
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+POPDEX_TOPICS = ("books1", "books5", "books50", "publicTrade")
+
+
+@dataclass
+class Endpoints:
+    binance_ws: str = "wss://fstream.binance.com/public/stream"
+    binance_rest: str = "https://fapi.binance.com"
+    popdex_ws: str = "wss://ws.popdex.xyz/v1/ws/public"
+    popdex_rest: str = "https://api.popdex.xyz"
+    popdex_rpc: str = "https://api.popdex.xyz/api/v1/web3/rpc"
+    popdex_chain_id: int = 2184
+    use_system_proxy: bool = False
+
+
+@dataclass
+class RecordConfig:
+    symbols: list[str] = field(
+        default_factory=lambda: ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "HYPEUSDT", "ZECUSDT"]
+    )
+    popdex_topics: list[str] = field(default_factory=lambda: ["books1", "books5", "publicTrade"])
+    data_dir: str = "data"
+    gzip_level: int = 5
+    flush_interval_s: float = 1.0
+    stats_interval_s: float = 60.0
+
+
+@dataclass
+class StrategyConfig:
+    symbols: list[str] = field(default_factory=lambda: ["BTCUSDT", "ETHUSDT"])
+    ratio_window_s: float = 120.0
+    ratio_sample_ms: int = 250
+    ratio_min_samples: int = 120
+    threshold_bp: float = 10.0
+    threshold_bp_by_symbol: dict[str, float] = field(default_factory=dict)
+    require_new_signal: bool = True
+    max_feed_lag_ms: float = 100.0
+    max_bn_gap_ms: float = 500.0
+    feed_silence_ms: float = 1000.0
+    reconnect_warmup_s: float = 10.0
+    min_stale_notional_usd: float = 300.0
+    max_resends: int = 1
+
+    def threshold_for(self, symbol: str) -> float:
+        return float(self.threshold_bp_by_symbol.get(symbol, self.threshold_bp))
+
+
+@dataclass
+class ExitConfig:
+    exit_mode: str = "taker"
+    hold_ms: int = 2000
+    hold_max_ms: int = 10000
+    stop_bp: float = 25.0
+    exit_slip_bp: float = 5.0
+    maker_wait_ms: int = 1500
+    exit_retry_max: int = 5
+    exit_give_up_s: float = 15.0
+
+
+@dataclass
+class RiskConfig:
+    order_notional_usd: float = 200.0
+    max_pos_notional_usd: float | None = None
+    max_gross_notional_usd: float | None = None
+    leverage: int = 3
+    daily_loss_limit_usd: float | None = None
+    markout_guard_n: int = 30
+    markout_horizon_s: float = 5.0
+    reject_limit: int = 10
+    reject_window_s: float = 60.0
+    write_quota_reserve: int = 2000
+    max_entries_per_min: int = 30
+    reconcile_s: float = 5.0
+    max_ip_weight_used: int = 900
+
+    @property
+    def pos_limit_usd(self) -> float:
+        if self.max_pos_notional_usd is not None:
+            return self.max_pos_notional_usd
+        return 2 * self.order_notional_usd
+
+    @property
+    def gross_limit_usd(self) -> float:
+        if self.max_gross_notional_usd is not None:
+            return self.max_gross_notional_usd
+        return 3 * self.order_notional_usd
+
+
+@dataclass
+class FeesConfig:
+    taker_bp: float = 3.2
+    maker_bp: float = 1.0
+
+
+@dataclass
+class LiveConfig:
+    enabled: bool = False
+
+
+@dataclass
+class Config:
+    use_uvloop: bool = True
+    endpoints: Endpoints = field(default_factory=Endpoints)
+    symbol_map: dict[str, str] = field(default_factory=dict)
+    record: RecordConfig = field(default_factory=RecordConfig)
+    strategy: StrategyConfig = field(default_factory=StrategyConfig)
+    exits: ExitConfig = field(default_factory=ExitConfig)
+    risk: RiskConfig = field(default_factory=RiskConfig)
+    fees: FeesConfig = field(default_factory=FeesConfig)
+    live: LiveConfig = field(default_factory=LiveConfig)
+
+    def binance_symbol(self, popdex_symbol: str) -> str:
+        """Binance name of a PopDEX symbol (the same name unless symbol_map says otherwise)."""
+        return self.symbol_map.get(popdex_symbol, popdex_symbol)
+
+
+class ConfigError(ValueError):
+    """The YAML file has an unknown key, a value of the wrong kind, or an impossible setting."""
+
+
+def _convert(path: str, value: Any, hint: Any) -> Any:
+    origin, args = typing.get_origin(hint), typing.get_args(hint)
+    if origin in (typing.Union, types.UnionType):
+        if value is None and type(None) in args:
+            return None
+        inner = [a for a in args if a is not type(None)]
+        return _convert(path, value, inner[0])
+    if dataclasses.is_dataclass(hint):
+        if not isinstance(value, dict):
+            raise ConfigError(f"{path}: expected a section (key: value lines)")
+        return _build(hint, value, path)
+    if origin is list:
+        if not isinstance(value, list):
+            raise ConfigError(f"{path}: expected a list")
+        return [_convert(f"{path}[{i}]", v, args[0]) for i, v in enumerate(value)]
+    if origin is dict:
+        if not isinstance(value, dict):
+            raise ConfigError(f"{path}: expected a mapping")
+        return {str(k): _convert(f"{path}.{k}", v, args[1]) for k, v in value.items()}
+    if hint is bool:
+        if not isinstance(value, bool):
+            raise ConfigError(f"{path}: expected true or false")
+        return value
+    if hint is int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigError(f"{path}: expected a whole number")
+        return value
+    if hint is float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ConfigError(f"{path}: expected a number")
+        return float(value)
+    if hint is str:
+        if not isinstance(value, str):
+            raise ConfigError(f"{path}: expected text")
+        return value
+    raise ConfigError(f"{path}: unsupported type {hint!r}")
+
+
+def _build(cls: type, data: dict, path: str) -> Any:
+    hints = typing.get_type_hints(cls)
+    names = {f.name for f in dataclasses.fields(cls)}
+    unknown = sorted(set(data) - names)
+    if unknown:
+        raise ConfigError(f"{path or 'config'}: unknown key(s) {unknown}")
+    kwargs = {k: _convert(f"{path}.{k}" if path else k, v, hints[k]) for k, v in data.items()}
+    return cls(**kwargs)
+
+
+def validate(cfg: Config) -> None:
+    s, e, r = cfg.strategy, cfg.exits, cfg.risk
+    problems: list[str] = []
+    if e.exit_mode not in ("taker", "maker_then_taker"):
+        problems.append("exits.exit_mode must be taker or maker_then_taker")
+    if s.threshold_bp <= 0 or any(v <= 0 for v in s.threshold_bp_by_symbol.values()):
+        problems.append("strategy thresholds must be above 0")
+    if s.ratio_sample_ms <= 0 or s.ratio_window_s <= 0:
+        problems.append("strategy.ratio_sample_ms and ratio_window_s must be above 0")
+    elif s.ratio_min_samples > s.ratio_window_s * 1000 / s.ratio_sample_ms:
+        problems.append("strategy.ratio_min_samples is more than the window can hold")
+    if r.order_notional_usd <= 0:
+        problems.append("risk.order_notional_usd must be above 0")
+    if r.pos_limit_usd < r.order_notional_usd:
+        problems.append("risk.max_pos_notional_usd must be at least order_notional_usd")
+    if r.gross_limit_usd < r.pos_limit_usd:
+        problems.append("risk.max_gross_notional_usd must be at least the per-symbol limit")
+    if r.leverage < 1:
+        problems.append("risk.leverage must be 1 or more")
+    if not 1 <= cfg.record.gzip_level <= 9:
+        problems.append("record.gzip_level must be 1..9")
+    bad_topics = sorted(set(cfg.record.popdex_topics) - set(POPDEX_TOPICS))
+    if bad_topics:
+        problems.append(f"record.popdex_topics has unknown topics {bad_topics}")
+    if cfg.live.enabled and r.daily_loss_limit_usd is None:
+        problems.append("live.enabled needs risk.daily_loss_limit_usd")
+    if problems:
+        raise ConfigError("; ".join(problems))
+
+
+def load_config(path: str | Path | None) -> Config:
+    """Read and check a YAML config file. With no path, return the defaults."""
+    data: Any = {}
+    if path is not None:
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        if not isinstance(data, dict):
+            raise ConfigError("the config file must be a mapping of sections")
+    cfg = _build(Config, data, "")
+    validate(cfg)
+    return cfg
