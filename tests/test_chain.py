@@ -211,6 +211,20 @@ class SignerTest(unittest.TestCase):
             G.split_signature(high_s)
 
 
+class AccountInfoTest(unittest.TestCase):
+    def test_call_and_answer(self):
+        call = E.get_account_info_call("0x" + "ab" * 20)
+        self.assertEqual(call[:4], E.selector("getAccountInfo(address)"))
+        self.assertEqual(call[16:36], bytes.fromhex("ab" * 20))
+        words = [1, 1, 5, 2, int("cd" * 20, 16), 0, 0, int("ef" * 20, 16)]
+        info = E.decode_account_info("0x" + b"".join(w.to_bytes(32, "big") for w in words).hex())
+        self.assertTrue(info["exists"])
+        self.assertEqual((info["subaccount_count"], info["delegator"], info["main"]), (2, "0x" + "cd" * 20, "0x" + "ef" * 20))
+        self.assertFalse(E.decode_account_info("0x" + "00" * 256)["exists"])
+        self.assertIsNone(E.decode_account_info("0x"))
+        self.assertIsNone(E.decode_account_info(None))
+
+
 def _log(signature: str, data_words: list[bytes], address: str = E.ORDER_CONTRACT) -> dict:
     return {"address": address, "topics": [E.event_topic(signature)], "data": "0x" + b"".join(data_words).hex()}
 

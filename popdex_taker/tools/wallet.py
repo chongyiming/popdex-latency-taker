@@ -202,6 +202,17 @@ class WalletAction:
                 f"可用保证金 {overview.get('availableMargin')}"]
 
 
+def no_account_message(address: str, network: str, after_signing: bool = False) -> str:
+    where = "测试网" if network == "testnet" else "主网"
+    if network == "testnet":
+        how = ("请用这个钱包打开 https://testnet-app.popdex.xyz/ ，按网页提示完成开户，再用网页里的水龙头"
+               "领测试 USDT（每次 1,000），到账后再试。")
+    else:
+        how = "请先在 PopDEX 网页用这个钱包充值，到账后再试。"
+    done = "PopDEX 拒绝了这笔交易，什么都没有执行。" if after_signing else "还没有签名，也没有发送任何东西。"
+    return f"钱包 {address} 在 PopDEX {where}上还没有账户（第一笔入金到账后才会建立）。{how}\n{done}"
+
+
 def _ms(value) -> str:
     try:
         ms = int(value)
@@ -225,10 +236,22 @@ class WalletSession:
     def _rpc(self, method: str, params: list):
         return rpc_sync(self.cfg.endpoints.popdex_rpc, method, params, use_proxy=self.cfg.endpoints.use_system_proxy)
 
+    def account_exists(self, address: str) -> bool | None:
+        """Account.getAccountInfo(address).exists by eth_call; None when it cannot be read
+        (then the send itself will tell)."""
+        call = {"to": E.ACCOUNT_CONTRACT, "data": "0x" + E.get_account_info_call(address).hex()}
+        try:
+            info = E.decode_account_info(self._rpc("eth_call", [call, "latest"]))
+        except RpcError:
+            return None
+        return None if info is None else info["exists"]
+
     def prepare(self, address: str, signature_chain_id: int) -> dict:
         main = _check_address(address, "钱包地址")
         if not isinstance(signature_chain_id, int) or signature_chain_id <= 0:
             raise ActionError("钱包的 chainId 不对")
+        if self.account_exists(main) is False:
+            raise ActionError(no_account_message(main, self.cfg.account.network))
         prepared = self.action.prepare(main)
         prepared.nonce = int(self._rpc("eth_getTransactionCount", [main, "pending"]), 16)
         prepared.signature_chain_id = signature_chain_id
@@ -260,6 +283,8 @@ class WalletSession:
         try:
             self._rpc("eth_sendRawTransaction", ["0x" + raw.hex()])
         except RpcError as exc:
+            if "core account not found" in exc.message.lower():
+                raise ActionError(no_account_message(prepared.main, self.cfg.account.network, True)) from None
             raise ActionError(f"PopDEX 拒绝了这笔交易：{exc.message}") from None
         with self.lock:
             self.pending = None

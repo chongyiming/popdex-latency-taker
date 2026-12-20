@@ -205,6 +205,30 @@ class WalletTest(FakeExchangeCase):
             session.submit(self.sign(session.pending.digest, "11" * 32))
         self.assertEqual(self.fake.calls, [])
 
+    def test_stops_before_signing_when_the_wallet_has_no_account(self):
+        session = WalletSession(self.cfg, WalletAction(self.cfg, "create-subaccount"))
+        with self.assertRaises(ActionError) as ctx:
+            session.prepare("0x" + "33" * 20, 1)
+        self.assertIn("还没有账户", str(ctx.exception))
+        self.assertIn("testnet-app.popdex.xyz", str(ctx.exception))
+        self.assertIsNone(session.pending)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_account_check_that_cannot_run_does_not_block(self):
+        self.fake.eth_call_broken = True
+        session = WalletSession(self.cfg, WalletAction(self.cfg, "create-subaccount"))
+        session.prepare(self.main, 1)
+        self.assertIsNotNone(session.pending)
+
+    def test_core_account_error_after_signing_is_explained(self):
+        session = WalletSession(self.cfg, WalletAction(self.cfg, "create-subaccount"))
+        session.prepare(self.main, 1)
+        self.fake.main = "0x" + "44" * 20  # the node no longer knows the signer
+        with self.assertRaises(ActionError) as ctx:
+            session.submit(self.sign(session.pending.digest))
+        self.assertIn("还没有账户", str(ctx.exception))
+        self.assertIn("什么都没有执行", str(ctx.exception))
+
     def test_refuses_to_approve_twice_and_checks_subaccounts(self):
         action = WalletAction(self.cfg, "approve-agent", agent=self.key.address)
         with self.assertRaises(ActionError):

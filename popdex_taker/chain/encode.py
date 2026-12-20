@@ -331,3 +331,30 @@ def decode_order_events(receipt: dict) -> list[OrderEvent]:
         except (IndexError, ValueError):
             events.append(OrderEvent(name, succeeded=False, code=-1))  # malformed: treat as failed
     return events
+
+
+# ---- account check (read-only, through eth_call) ----
+
+GET_ACCOUNT_INFO = "getAccountInfo(address)"
+
+
+def get_account_info_call(account: str) -> bytes:
+    """Account contract view: does this address have a PopDEX account yet? An account exists
+    only after its first deposit is credited (PopDEX docs, deposits and transfers)."""
+    return selector(GET_ACCOUNT_INFO) + _address(account)
+
+
+def decode_account_info(result_hex) -> dict | None:
+    """(exists, accountType, nonce, subaccountCount, delegator, expiresAt, isExpired, main);
+    None when the answer is too short to be one."""
+    if not isinstance(result_hex, str):
+        return None
+    try:
+        w = _words(result_hex)
+    except ValueError:
+        return None
+    if len(w) < 8:
+        return None
+    return {"exists": bool(_u(w[0])), "account_type": _u(w[1]), "nonce": _u(w[2]), "subaccount_count": _u(w[3]),
+            "delegator": "0x" + w[4][12:].hex(), "expires_at": _u(w[5]), "is_expired": bool(_u(w[6])),
+            "main": "0x" + w[7][12:].hex()}

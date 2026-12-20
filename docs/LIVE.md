@@ -54,9 +54,9 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 ## 4. 准备账户里的钱
 
-- 测试网：用装了钱包插件的浏览器打开 https://testnet-app.popdex.xyz/ ，连接钱包，用网页里的水龙头领测试币。
+- 测试网：用装了钱包插件的浏览器打开 https://testnet-app.popdex.xyz/ ，连接钱包，按网页提示完成开户（接受条款、创建 Agent），再用网页里的水龙头领测试 USDT（每次 1,000）。
 - 主网：在 PopDEX 网页小额充值。
-- 账户要先有到账的入金，才能授权代理。
+- PopDEX 账户要等第一笔入金到账才会建立，在那之前发的任何交易都会被拒（`Core account not found`）。`wallet` 命令会在签名前先检查，没有账户就直接告诉你。
 
 用子账户的话，在 Mac 上再做两步（每步都要在钱包里签一次名）：
 

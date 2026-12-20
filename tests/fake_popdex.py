@@ -94,6 +94,7 @@ class FakePopdex:
         self.subscribed_wallets: set[str] = set()
         self.status_override: dict[str, int] = {}  # path prefix -> HTTP status (429, 403 tests)
         self.rpc_broken = False  # answer RPC calls with a 502 page (a lost answer)
+        self.eth_call_broken = False  # eth_call answers with an error
         self._loop: asyncio.AbstractEventLoop | None = None
         self._runner: web.AppRunner | None = None
         self._thread: threading.Thread | None = None
@@ -260,6 +261,14 @@ class FakePopdex:
             result = hex(self.main_nonce)
         elif method == "eth_getTransactionReceipt":
             result = self.receipts.get(params[0])
+        elif method == "eth_call":
+            data = bytes.fromhex(params[0]["data"][2:])
+            if data[:4] == E.selector(E.GET_ACCOUNT_INFO) and not self.eth_call_broken:
+                who = ("0x" + data[16:36].hex()).lower()
+                known = {a.lower() for a in (self.main, self.account, *self.subaccounts)} | set(self.agents)
+                result = "0x" + (_word(1 if who in known else 0) + b"\0" * 32 * 7).hex()
+            else:
+                error = {"code": -32000, "message": "execution reverted"}
         elif method == "core_getTransactionFailure":
             result = {"message": "fake failure"}
         elif method == "eth_sendRawTransaction":
