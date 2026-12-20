@@ -76,7 +76,9 @@ fees:
 
 # ---- 实盘开关：只能由你自己改成 true ----
 live:
-  enabled: false
+  enabled: false              # 实盘开关：只有你自己改成 true；还要在命令里加 --live
+  log_dir: logs               # 每天一个 live_YYYY-MM-DD.jsonl：信号、订单、交易、提醒
+  state_dir: state            # HALT 文件（每日亏损停机后要手动删掉）和当天开始时的权益
 
 # ---- 交易账户（M3 起用到）----
 account:

@@ -117,13 +117,14 @@ class AccountOrder:
     qty: str
     filled_qty: str
     avg_price: str | None
-    fee: str | None
+    fee: str | None  # the order's total fee so far
     reduce_only: bool
     time_in_force: str | None
     created_block: int | None
     block: int | None
     push_ts: int | None
     recv_us: int
+    filled_value: str | None = None  # filledQuoteQty: USD filled so far
 
     @classmethod
     def from_push(cls, row: dict, block: int | None, push_ts: int | None, recv_us: int) -> "AccountOrder":
@@ -133,7 +134,8 @@ class AccountOrder:
                    price=str(row.get("price") or "0"), qty=str(row.get("qty") or "0"),
                    filled_qty=str(row.get("filledQty") or "0"), avg_price=row.get("avgDealPrice"),
                    fee=_fee(row), reduce_only=bool(row.get("reduceOnly")), time_in_force=row.get("timeInForce"),
-                   created_block=_opt_int(row.get("createdBlock")), block=block, push_ts=push_ts, recv_us=recv_us)
+                   created_block=_opt_int(row.get("createdBlock")), block=block, push_ts=push_ts, recv_us=recv_us,
+                   filled_value=row.get("filledQuoteQty"))
 
     @property
     def is_final(self) -> bool:

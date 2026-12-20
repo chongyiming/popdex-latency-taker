@@ -121,6 +121,8 @@ class FeesConfig:
 @dataclass
 class LiveConfig:
     enabled: bool = False
+    log_dir: str = "logs"  # live_YYYY-MM-DD.jsonl: every signal, order, trade and alert
+    state_dir: str = "state"  # the HALT file and the start-of-day equity
 
 
 @dataclass
@@ -234,6 +236,8 @@ def validate(cfg: Config) -> None:
         problems.append(f"record.popdex_topics has unknown topics {bad_topics}")
     if cfg.live.enabled and r.daily_loss_limit_usd is None:
         problems.append("live.enabled needs risk.daily_loss_limit_usd")
+    if r.daily_loss_limit_usd is not None and r.daily_loss_limit_usd <= 0:
+        problems.append("risk.daily_loss_limit_usd must be > 0")
     if cfg.account.network not in NETWORKS:
         problems.append(f"account.network must be one of {sorted(NETWORKS)}")
     for key in ("address", "main_address"):

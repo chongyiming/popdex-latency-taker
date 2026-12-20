@@ -10,6 +10,8 @@ On the server, with the agent key (see docs/LIVE.md):
     python3 -m popdex_taker agent new | show | status | revoke-self
     python3 -m popdex_taker check    [--symbol BTCUSDT] [--yes]     real orders of the smallest size
     python3 -m popdex_taker kill     [--all] [--symbols A,B] [--yes] cancel all orders, close all positions
+    python3 -m popdex_taker live --live [--confirm-account 0x…] [--duration S]   real trading (only you start it)
+    python3 -m popdex_taker report   [--date YYYY-MM-DD] [--out FILE]  daily report from the live log
 
 On your own computer, signed by your browser wallet:
     python3 -m popdex_taker wallet approve-agent | revoke-agent | extend-agent | create-subaccount
@@ -107,6 +109,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--symbols", help="comma-separated PopDEX symbols")
     p.add_argument("--yes", action="store_true", help="do not ask")
 
+    p = sub.add_parser("live", help="real trading: needs live.enabled in the config and --live (see docs/LIVE.md)")
+    p.add_argument("--live", action="store_true", help="required: really send orders")
+    p.add_argument("--confirm-account", help="the trading account address, instead of typing it (nohup/tmux)")
+    p.add_argument("--duration", type=float, help="seconds, then stop (cancel all, close all, exit)")
+
+    p = sub.add_parser("report", help="daily report from the live log")
+    p.add_argument("--date", help="UTC day YYYY-MM-DD (default: today)")
+    p.add_argument("--log-dir", help="default: live.log_dir in the config")
+    p.add_argument("--out", help="also save the JSON report (with one joined row per trade) here")
+
     p = sub.add_parser("wallet", help="main-wallet actions signed in your browser (run on your own computer)")
     p.add_argument("action", choices=["approve-agent", "revoke-agent", "extend-agent", "create-subaccount",
                                       "to-subaccount", "from-subaccount"])
@@ -134,8 +146,24 @@ def main(argv: list[str] | None = None) -> int:
         apply_network(cfg, args.network)
     log.info("config: %s (network %s)", path or "built-in defaults", cfg.account.network)
 
-    if args.command in ("agent", "check", "kill", "wallet"):
+    if args.command in ("agent", "check", "kill", "live", "wallet"):
         return _trading_command(cfg, args)
+
+    if args.command == "report":
+        from .tools.report import format_report, report_for_day
+        from .util import dumps
+
+        try:
+            path, report = report_for_day(args.log_dir or cfg.live.log_dir, args.date)
+        except FileNotFoundError as exc:
+            print(f"❌ {exc}", file=sys.stderr)
+            return 2
+        print(format_report(report, path.stem.split("_", 1)[-1]))
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(dumps(report), encoding="utf-8")
+            print(f"\n报告文件：{args.out}")
+        return 0
 
     if args.command == "record":
         from .modes.record import run_record
@@ -208,6 +236,12 @@ def _trading_command(cfg: Config, args: argparse.Namespace) -> int:
             from .tools.order_check import run_check
 
             return run_async(cfg, run_check(cfg, args.symbol.upper(), args.yes))
+
+        if args.command == "live":
+            from .modes.live import preflight, run_live
+
+            key, specs = preflight(cfg, args.live, args.confirm_account)
+            return run_async(cfg, run_live(cfg, key, specs, args.duration))
 
         if args.command == "kill":
             from .tools.trading import confirm, run_kill

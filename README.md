@@ -1,7 +1,8 @@
 # PopDEX 延迟吃单程序
 
-按 [PROMPT.md](PROMPT.md) 开发。已完成：**M1 测速 + 录数据**（只读）、**M3 下单模块和工具**（代理密钥、授权、下单检查、一键平仓）。
-按你的决定跳过了 M2（回测和只看信号不下单的 shadow）。策略和 live 模式（M4）还没写。
+按 [PROMPT.md](PROMPT.md) 开发。已完成：**M1 测速 + 录数据**（只读）、**M3 下单模块和工具**（代理密钥、授权、下单检查、一键平仓；2026-12-20 测试网 `check` 全部通过，结果见 [docs/DOC_CHECK.md](docs/DOC_CHECK.md) 第 5 节）、
+**M4 策略和 live 模式**（代码和测试完成，还没在测试网跑过；步骤见 [docs/LIVE.md](docs/LIVE.md) 第 9 步）。
+按你的决定跳过了 M2（回测和只看信号不下单的 shadow）。
 
 ## 安装
 
@@ -30,6 +31,8 @@ python -m popdex_taker summary --date 2026-12-20   # 检查录下的数据：缺
 python -m popdex_taker agent new | show | status | revoke-self
 python -m popdex_taker check [--symbol BTCUSDT]    # 最小数量真实下单，检查各环节并计时
 python -m popdex_taker kill [--all]                # 撤掉所有挂单、平掉所有仓位
+python -m popdex_taker live --live [--duration S]  # 实盘（只由你启动；配置里还要 live.enabled: true）
+python -m popdex_taker report [--date YYYY-MM-DD]  # live 日报
 # 在你自己的电脑上（浏览器钱包签名）
 python -m popdex_taker wallet approve-agent | revoke-agent | extend-agent | create-subaccount | to-subaccount | from-subaccount
 ```
@@ -74,13 +77,21 @@ popdex_taker/
   tools/trading.py     agent、kill 命令
   tools/order_check.py check 命令
   tools/wallet.py      wallet 命令（本机签名页面）
+  strategy/signal.py   报价、盘口、入场信号、平仓价
+  strategy/fair.py     合理价：120 秒比例中位数（不含最新样本）
+  strategy/position.py 订单、交易（一轮开平仓）、每个品种的状态
+  strategy/engine.py   策略引擎：过滤、下单、补发、平仓、对账、1/5/30 秒结果（不碰网络，测试用假时钟）
+  risk.py              额度、日亏损、被拒次数、写入额度、429 暂停
+  journal.py           live 日志（每天一个 JSONL）
+  modes/live.py        live 命令：启动检查、行情和推送、发单、对账、停止时撤单全平
+  tools/report.py      report 命令（日报）
 config/example.yaml    全部参数（PROMPT.md 第 10 节）
 deploy/                AWS 一键安装（setup_ec2.sh）、启动录制服务（start_recorder.sh）、systemd 服务文件
 docs/                  部署说明、文档核对
-tests/                 单元测试（包括用本机假服务器跑的端到端测试；tests/fake_popdex.py 是假的 PopDEX）
+tests/                 单元测试（包括用本机假服务器跑的端到端测试；tests/fake_popdex.py 和 fake_binance.py 是假的交易所）
 ```
 
-和 PROMPT.md 第 9 节的建议结构相比：代码放在 `popdex_taker/` 包里而不是 `src/`，下单模块叫 `chain/`（不是 `exec/`），工具做成子命令（`python -m popdex_taker probe`），这样导入更简单。策略、风控在 M4 加入。
+和 PROMPT.md 第 9 节的建议结构相比：代码放在 `popdex_taker/` 包里而不是 `src/`，下单模块叫 `chain/`（不是 `exec/`），工具做成子命令（`python -m popdex_taker probe`），这样导入更简单。策略在 `strategy/`，风控在 `risk.py`。
 
 ## 安全
 

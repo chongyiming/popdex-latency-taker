@@ -1,7 +1,7 @@
-# 实盘准备（M3）：代理密钥、授权、下单检查、一键平仓
+# 实盘：代理密钥、授权、下单检查、一键平仓（M3），live 模式（M4）
 
-这一步做好了"下单"这一层：编码、签名、发送、读回执和账户推送，加上几个由你运行的工具。
-策略本身（合理价、信号、自动开平仓、风控、live 模式）是 M4，还没有写。
+第 1–8 步（M3）是"下单"这一层：编码、签名、发送、读回执和账户推送，加上几个由你运行的工具。
+第 9 步（M4）是策略本身：合理价、信号、自动开平仓、风控，也就是 `live` 命令。
 
 **所有会发交易的命令都由你自己运行。** 先在测试网走一遍，再换主网。
 
@@ -138,6 +138,116 @@ cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker check
 3. AWS：`agent new` 生成主网代理（另一把密钥 `agent_mainnet.key`）。
 4. Mac：第 5 步的命令去掉 `--network testnet`。
 5. AWS：`agent status`，然后 `check`，把输出贴给我。
+
+## 9. live（M4）：先测试网，再主网
+
+### 它做什么
+
+每次币安报价变化时：用"PopDEX 价格 ÷ 币安价格"过去 120 秒的中位数，算出 PopDEX 现在"应该"在哪里。
+PopDEX 的卖一价比应该的低 10 bp 以上（或买一价高 10 bp 以上），而且第 3.4 节的检查都通过，就发一笔 IOC 限价单吃掉这些旧报价。
+成交后最多拿 2 秒（价格追上、反向信号、止损会更早平），用只减仓的 IOC 平掉；平不掉就重试，5 次或 15 秒还不行就 closeAllPositions。
+
+启动后先收 30 秒行情算比例，之后才会下单。比例没准备好、行情断了、刚重连、对账不清楚的时候都不开仓。
+
+### 风控（第 4 节）
+
+| 情况 | 程序做什么 |
+|---|---|
+| 每笔 / 每个品种 / 合计 | 不超过 `order_notional_usd` / 2 倍 / 3 倍；在途的单子按全部成交算 |
+| 今天亏损（权益 − UTC 0 点的权益）到 `daily_loss_limit_usd` | 撤单、全平、停止，写 `state/HALT`，要你手动删掉才能再启动 |
+| 某品种最近 30 笔开仓的 5 秒结果（扣两次手续费）平均是负的 | 关掉这个品种（重启才恢复） |
+| 60 秒内被拒超过 10 次 | 停止 |
+| 写入额度低于 2000，或用完 | 只平仓不开仓 |
+| 收到 429 | 按 Retry-After 等待，期间什么都不发 |
+| 收到 403 | 停止 |
+| 推送和自己记的仓位对不上、订单 3 秒没结果、收到不是自己下的单 | 这个品种不开仓，用 REST 仓位为准；10 秒还不清楚就 closeAllPositions |
+| 每分钟开仓 | 最多 30 笔 |
+
+停止（Ctrl-C、`kill -TERM`、`--duration` 到时间、风控停止）时：不再开仓，撤掉所有挂单、平掉所有仓位（cancelAllOrders + closeAllPositions），用 REST 确认清空，没清空再来（最多 3 轮），然后退出。
+
+### 9.1 测试网 live
+
+测试网账户要有保证金：默认每笔 200 美元、合计最多 600 美元，杠杆 3 倍要约 200 美元保证金。测试币不够就把每笔改小（下面用 50）。
+
+1. AWS：更新代码，改配置（`live.enabled` 只能由你打开）：
+
+```bash
+cd ~/popdex-latency-taker && git pull
+```
+
+```bash
+sed -i 's/^  enabled: false/  enabled: true/; s/^  daily_loss_limit_usd: null/  daily_loss_limit_usd: 20/; s/^  order_notional_usd: 200 /  order_notional_usd: 50 /' config/local.yaml
+```
+
+```bash
+grep -n "enabled:\|daily_loss_limit_usd:\|order_notional_usd:\|network:" config/local.yaml
+```
+
+应该看到 `enabled: true`、`daily_loss_limit_usd: 20`、`order_notional_usd: 50`、`network: testnet`。
+
+2. AWS：在 tmux 里启动（断开 SSH 也会继续跑），先跑 30 分钟，到时间自己停。没装 tmux 的话先装：
+
+```bash
+command -v tmux >/dev/null || sudo dnf install -y tmux || sudo apt-get install -y tmux
+```
+
+```bash
+tmux new -s live
+```
+
+```bash
+cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker --network testnet live --live --duration 1800
+```
+
+它会显示账户、每笔金额、亏损上限，然后要你输入交易账户地址确认（子账户 `0x511a…`）。
+离开 tmux 但让它继续跑：先按 Ctrl-B，放开，再按 D。回来看：`tmux attach -t live`。提前停：在 tmux 里按 Ctrl-C。
+
+3. 跑完后看日报，把**启动到停止的终端输出**和**日报**整段贴给我：
+
+```bash
+cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker report
+```
+
+测试网的流动性和别的参与者都和主网不一样，这一步只看程序对不对（下单、成交、平仓、对账、停止），不看赚不赚钱。
+
+### 9.2 主网（阶段 A）
+
+测试网结果没问题、你决定上主网以后：
+
+1. 先按第 8 步换主网（主网代理、授权、`check`）。
+2. 配置里填**你决定的**每日亏损上限和每笔金额（阶段 A 每笔不超过 200 美元）。
+3. 启动（去掉 `--network testnet` 和 `--duration`）：
+
+```bash
+cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker live --live
+```
+
+阶段 A 至少要 100 笔开仓，再看成交率、扣费后每笔收益和 5 秒结果。每天跑 `report` 把结果给我。
+
+### 后台运行的另一种方法：nohup
+
+不用 tmux 的话，用 `--confirm-account` 代替手动输入（地址换成你的交易账户）：
+
+```bash
+cd ~/popdex-latency-taker && nohup .venv/bin/python -m popdex_taker live --live --confirm-account 0x你的交易账户 > logs/live_console.log 2>&1 &
+```
+
+停止：先找到进程号，再发 SIGTERM（它会撤单全平后退出）：
+
+```bash
+pgrep -af "popdex_taker.*live"
+```
+
+```bash
+kill -TERM <进程号>
+```
+
+### 日志和 HALT
+
+- `logs/live_YYYY-MM-DD.jsonl`（UTC 日期）：每个信号、每笔订单、回执、每笔交易（扣费后盈亏、平仓原因）、1/5/30 秒结果、提醒、停止原因。用 `trade` 编号连起来；`report --out 文件.json` 会把每笔交易的这些合成一行。
+- 终端每 60 秒一行状态：行情、比例是否就绪、信号和开仓次数、仓位、今天盈亏、写入额度。⚠️ 开头的是提醒（日亏损、品种被关、行情断线超过 10 秒、对账不一致、额度偏低）。Telegram 提醒还没做。
+- `state/HALT`：每日亏损触发后写入。看完原因、确认没问题后删掉才能再启动：`rm state/HALT`。
+- `state/day_YYYY-MM-DD.json`：当天第一次启动时的权益（重启不会把亏损清零）。
 
 ## 一键平仓：kill
 

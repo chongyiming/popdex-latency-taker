@@ -9,14 +9,14 @@ cd "$(dirname "$0")/.."
 
 echo "== 1/4 system packages"
 if command -v dnf >/dev/null 2>&1; then  # Amazon Linux 2023
-  sudo dnf install -y python3.12 python3.12-pip chrony \
-    || sudo dnf install -y python3.11 python3.11-pip chrony
+  sudo dnf install -y python3.12 python3.12-pip chrony tmux \
+    || sudo dnf install -y python3.11 python3.11-pip chrony tmux
   PY="$(command -v python3.12 || command -v python3.11)"
   CHRONY_CONF=/etc/chrony.conf
   CHRONY_SERVICE=chronyd
 elif command -v apt-get >/dev/null 2>&1; then  # Ubuntu
   sudo env DEBIAN_FRONTEND=noninteractive apt-get update -y
-  sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y python3-venv chrony
+  sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y python3-venv chrony tmux
   PY="$(command -v python3)"
   CHRONY_CONF=/etc/chrony/chrony.conf
   CHRONY_SERVICE=chrony

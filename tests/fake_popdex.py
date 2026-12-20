@@ -66,6 +66,11 @@ def _word(value: int) -> bytes:
     return value.to_bytes(32, "big", signed=value < 0)
 
 
+def _oid_word(oid: str) -> bytes:
+    """clientOid in an event; closeAllPositions orders have none."""
+    return E.client_oid_bytes(oid) if oid else b"\0" * 32
+
+
 def _addr_word(address: str) -> bytes:
     return b"\0" * 12 + bytes.fromhex(address[2:])
 
@@ -78,6 +83,9 @@ class FakePopdex:
         self.main = main or account
         self.chain_id = chain_id
         self.bid, self.ask = Decimal(bid), Decimal(ask)
+        self.books: dict[str, dict[str, list[list[Decimal]]]] = {}  # set_book(): IOCs walk these levels
+        self.book_subs: list[tuple[web.WebSocketResponse, str]] = []  # (socket, symbol) on books5
+        self.equity = Decimal("100.00")
         self.positions: dict[str, Decimal] = {}
         self.position_mode = "Hedge"
         self.leverage = {"BTCUSDT": 20, "ETHUSDT": 20}
@@ -208,7 +216,7 @@ class FakePopdex:
         return self._ok(request, [])
 
     async def h_overview(self, request):
-        return self._ok(request, {"accountEquity": "100.00", "availableMargin": "90.00"})
+        return self._ok(request, {"accountEquity": str(self.equity), "availableMargin": "90.00"})
 
     async def h_mode(self, request):
         return self._ok(request, {"positionMode": self.position_mode})
@@ -234,8 +242,49 @@ class FakePopdex:
                 if "walletId" in arg:
                     self.subscribed_wallets.add(arg["walletId"].lower())
                 await ws.send_str(json.dumps({"event": "subscribe", "arg": arg}))
+                if arg.get("topic") == "books5" and arg.get("symbol"):
+                    self.book_subs.append((ws, arg["symbol"]))
+                    if arg["symbol"] in self.books:
+                        await ws.send_str(self.book_message(arg["symbol"]))
         self.sockets.remove(ws)
+        self.book_subs = [(w, sym) for w, sym in self.book_subs if w is not ws]
         return ws
+
+    # ---- books (books5 snapshots, pushed on every change) ----
+
+    def set_book(self, symbol: str, bids: list, asks: list) -> None:
+        """From the test thread: replace the book and push it to books5 subscribers."""
+        book = {"bids": [[Decimal(str(p)), Decimal(str(q))] for p, q in bids],
+                "asks": [[Decimal(str(p)), Decimal(str(q))] for p, q in asks]}
+
+        async def apply() -> None:
+            self.books[symbol] = book
+            await self.push_book(symbol)
+
+        asyncio.run_coroutine_threadsafe(apply(), self._loop).result(5)
+
+    def book_message(self, symbol: str) -> str:
+        book = self.books[symbol]
+        now_ms = int(time.time() * 1000)
+        return json.dumps({"action": "snapshot", "arg": {"category": "Futures", "topic": "books5", "symbol": symbol},
+                           "data": {"b": [[str(p), str(q)] for p, q in book["bids"][:5]],
+                                    "a": [[str(p), str(q)] for p, q in book["asks"][:5]], "ts": str(now_ms)},
+                           "ts": str(now_ms), "blockNumber": str(self.block)})
+
+    async def push_book(self, symbol: str) -> None:
+        self.block += 1
+        text = self.book_message(symbol)
+        for ws, sym in list(self.book_subs):
+            if sym == symbol and not ws.closed:
+                await ws.send_str(text)
+
+    def best(self, symbol: str, side: str) -> Decimal:
+        """The price a market order of this side gets: the book's best level, else the fixed bid/ask."""
+        book = self.books.get(symbol)
+        levels = (book["asks"] if side == "Buy" else book["bids"]) if book else None
+        if levels:
+            return levels[0][0]
+        return self.ask if side == "Buy" else self.bid
 
     async def push(self, topic: str, rows: list[dict]) -> None:
         msg = json.dumps({"action": "update", "arg": {"walletId": self.account, "topic": topic},
@@ -326,8 +375,8 @@ class FakePopdex:
             for sym in [s for s in list(self.positions) if symbol_id in (0, int(SYMBOLS[s]["symbolId"]))]:
                 qty = self.positions[sym]
                 if qty != 0:
-                    log = await self.fill_order(sym, "Sell" if qty > 0 else "Buy", abs(qty),
-                                                self.bid if qty > 0 else self.ask, "closeAll", True)
+                    side = "Sell" if qty > 0 else "Buy"
+                    log = await self.fill_order(sym, side, abs(qty), self.best(sym, side), "", True)
                     ids.append(_int(bytes.fromhex(log["data"][2:66])))
             return [self.log(E.CLOSE_ALL_POSITIONS_EVENT,
                              [_word(160), _word(192 + 32 * len(ids)), _word(224 + 32 * len(ids)), _word(1), _word(0),
@@ -362,29 +411,54 @@ class FakePopdex:
         self.placed.append({"side": side, "price": price, "qty": qty, "reduce_only": reduce_only, "clientOid": oid,
                             "tif": params[3], "stp": params[9]})
         held = self.positions.get(sym, Decimal(0))
-        crosses = price >= self.ask if side == "Buy" else price <= self.bid
         if reduce_only and (held == 0 or (held > 0) == (side == "Buy")):
             return await self.end_order(sym, side, price, qty, oid, "Rejected", reduce_only)
+        if reduce_only:
+            qty = min(qty, abs(held))
+        if sym in self.books:
+            return await self.walk_book(sym, side, price, qty, oid, reduce_only)
+        crosses = price >= self.ask if side == "Buy" else price <= self.bid
         if not crosses:
             return await self.end_order(sym, side, price, qty, oid, "Cancelled", reduce_only)
         return await self.fill_order(sym, side, qty, self.ask if side == "Buy" else self.bid, oid, reduce_only)
+
+    async def walk_book(self, sym, side, price, qty, oid, reduce_only) -> dict:
+        """An IOC against the book: take every level at or better than the limit, then cancel the rest."""
+        levels = self.books[sym]["asks" if side == "Buy" else "bids"]
+        left, value = qty, Decimal(0)
+        while left > 0 and levels and (levels[0][0] <= price if side == "Buy" else levels[0][0] >= price):
+            take = min(left, levels[0][1])
+            value += take * levels[0][0]
+            left -= take
+            levels[0][1] -= take
+            if levels[0][1] == 0:
+                levels.pop(0)
+        filled = qty - left
+        if filled == 0:
+            return await self.end_order(sym, side, price, qty, oid, "Cancelled", reduce_only)
+        status = "FullyFilled" if left == 0 else "PartiallyFilledCancelled"
+        log = await self.fill_order(sym, side, filled, value / filled, oid, reduce_only, status=status, order_qty=qty)
+        await self.push_book(sym)
+        return log
 
     async def end_order(self, sym, side, price, qty, oid, status, reduce_only) -> dict:
         order_id = next(self.order_ids)
         await self.push("order", [{"orderId": str(order_id), "clientOid": oid, "symbol": sym, "side": side,
                                    "status": status, "price": str(price), "qty": str(qty), "filledQty": "0",
                                    "reduceOnly": reduce_only, "timeInForce": "IOC", "feeDetail": [{"fee": None}]}])
-        return self.log(E.ORDER_CREATE, [_word(order_id), E.client_oid_bytes(oid), _word(E.to_fixed18(price)),
+        return self.log(E.ORDER_CREATE, [_word(order_id), _oid_word(oid), _word(E.to_fixed18(price)),
                                          _word(E.to_fixed18(qty)), _word(0), _word(6), _word(1), _word(0)])
 
-    async def fill_order(self, sym, side, qty, fill_price, oid, reduce_only) -> dict:
+    async def fill_order(self, sym, side, qty, fill_price, oid, reduce_only, status="FullyFilled",
+                         order_qty=None) -> dict:
         order_id = next(self.order_ids)
         signed = qty if side == "Buy" else -qty
         self.positions[sym] = self.positions.get(sym, Decimal(0)) + signed
         fee = (qty * fill_price * Decimal("0.00032")).quantize(Decimal("0.000001"))
         await self.push("order", [{"orderId": str(order_id), "clientOid": oid, "symbol": sym, "side": side,
-                                   "status": "FullyFilled", "price": str(fill_price), "qty": str(qty),
-                                   "filledQty": str(qty), "avgDealPrice": str(fill_price), "reduceOnly": reduce_only,
+                                   "status": status, "price": str(fill_price), "qty": str(order_qty or qty),
+                                   "filledQty": str(qty), "filledQuoteQty": str(qty * fill_price),
+                                   "avgDealPrice": str(fill_price), "reduceOnly": reduce_only,
                                    "timeInForce": "IOC", "feeDetail": [{"fee": str(fee)}]}])
         await self.push("fill", [{"execId": str(next(self.exec_ids)), "orderId": str(order_id), "clientOid": oid,
                                   "symbol": sym, "side": side, "execPrice": str(fill_price), "execQty": str(qty),
@@ -392,5 +466,5 @@ class FakePopdex:
         held = self.positions[sym]
         await self.push("position", [{"symbol": sym, "holdQty": str(abs(held)),
                                       "positionSide": "Long" if held >= 0 else "Short"}])
-        return self.log(E.ORDER_CREATE, [_word(order_id), E.client_oid_bytes(oid), _word(E.to_fixed18(fill_price)),
+        return self.log(E.ORDER_CREATE, [_word(order_id), _oid_word(oid), _word(E.to_fixed18(fill_price)),
                                          _word(E.to_fixed18(qty)), _word(0), _word(5), _word(1), _word(0)])
