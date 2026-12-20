@@ -7,6 +7,7 @@ endpoints:
   # 币安 2026-03 起按数据类型分路径：bookTicker 等高频行情在 /public；旧地址只剩部分数据，官方要求迁移
   binance_ws: wss://fstream.binance.com/public/stream
   binance_rest: https://fapi.binance.com   # 测速时读币安服务器时间，估算时钟偏差
+  # 下面 4 个 PopDEX 地址由最后的 account.network 决定（mainnet / testnet），这里写的只作参考
   popdex_ws: wss://ws.popdex.xyz/v1/ws/public
   popdex_rest: https://api.popdex.xyz
   popdex_rpc: https://api.popdex.xyz/api/v1/web3/rpc
@@ -76,3 +77,10 @@ fees:
 # ---- 实盘开关：只能由你自己改成 true ----
 live:
   enabled: false
+
+# ---- 交易账户（M3 起用到）----
+account:
+  network: mainnet            # mainnet 或 testnet；会把上面 PopDEX 的地址和 chain id 全部换成对应网络的
+  address: null               # 代理替它下单的账户：子账户地址，或者单独钱包的地址
+  main_address: null          # 授权代理的主钱包地址；用单独钱包（不用子账户）时可以不填
+  agent_key_file: "~/.popdex-taker/agent_{network}.key"   # 代理私钥文件（权限 600），{network} 会换成网络名

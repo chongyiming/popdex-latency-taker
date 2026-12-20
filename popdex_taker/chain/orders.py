@@ -1,0 +1,145 @@
+"""Send calls to the Order and UserConfig contracts, signed by the agent key.
+
+On the hot path nothing waits for the network except the one send: the gas price and gas
+limit are settled at start (prepare), and the nonce is the clock (TimestampNonce).
+Results are read later: from the account pushes (order, fill, position), and from the
+receipt (OrderCreate.succeeded and code) in the background.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import time
+from decimal import Decimal
+
+from . import encode as E
+from .client import PopdexHttp, RpcError, SendResult
+from .signer import AgentKey, TimestampNonce
+
+FALLBACK_GAS_LIMIT = 300_000  # used only when the node cannot estimate; gas costs nothing here
+MIN_GAS_LIMIT = 50_000
+
+
+class OrderSender:
+    def __init__(self, http: PopdexHttp, key: AgentKey, account: str, chain_id: int) -> None:
+        E.address_bytes(account)  # validates
+        self.http = http
+        self.key = key
+        self.account = account
+        self.chain_id = chain_id
+        self.gas_price = 0
+        self.gas_limit = FALLBACK_GAS_LIMIT
+        self.nonce = TimestampNonce()
+        self._seq = itertools.count(1)
+
+    async def prepare(self, sample_calls: dict[str, tuple[str, bytes]] | None = None) -> dict:
+        """Check the chain id, read the gas price, and size the gas limit from estimates.
+        sample_calls: name -> (contract, call data) to estimate besides noop()."""
+        chain_id = int(await self.http.rpc("eth_chainId", []), 16)
+        if chain_id != self.chain_id:
+            raise RuntimeError(f"RPC chain id is {chain_id}, config says {self.chain_id}")
+        self.gas_price = int(await self.http.rpc("eth_gasPrice", []), 16)
+        calls = {"noop": (E.ORDER_CONTRACT, E.noop_call())}
+        calls.update(sample_calls or {})
+        estimates: dict[str, int | str] = {}
+        for name, (to, data) in calls.items():
+            try:
+                tx = {"from": self.key.address, "to": to, "data": "0x" + data.hex()}
+                estimates[name] = int(await self.http.rpc("eth_estimateGas", [tx]), 16)
+            except RpcError as exc:
+                estimates[name] = f"error: {exc.message[:120]}"
+        numbers = [v for v in estimates.values() if isinstance(v, int)]
+        self.gas_limit = max(MIN_GAS_LIMIT, 2 * max(numbers)) if numbers else FALLBACK_GAS_LIMIT
+        return {"chain_id": chain_id, "gas_price": self.gas_price, "gas_estimates": estimates,
+                "gas_limit": self.gas_limit}
+
+    def client_oid(self, tag: str, symbol_id: int) -> str:
+        """Unique and readable: tag + symbol id + ms time + sequence, e.g. e20000x1797782400123-7."""
+        return f"{tag}{symbol_id}x{int(time.time() * 1000)}-{next(self._seq)}"
+
+    async def send(self, to: str, data: bytes) -> SendResult:
+        nonce = self.nonce.next()
+        raw, tx_hash = self.key.sign_legacy(chain_id=self.chain_id, nonce=nonce, gas_price=self.gas_price,
+                                            gas=self.gas_limit, to=to, data=data)
+        result = await self.http.send_raw(raw)
+        result.nonce = nonce
+        if result.tx_hash is None:
+            result.tx_hash = "0x" + tx_hash.hex()  # for lookups, also when the answer was lost
+        return result
+
+    async def place(self, symbol_id: int, client_oid: str, side: int, time_in_force: int, price: Decimal,
+                    qty: Decimal, *, reduce_only: bool = False) -> SendResult:
+        params = E.order_params(side, time_in_force, reduce_only=reduce_only)
+        return await self.send(E.ORDER_CONTRACT,
+                               E.place_order_call(self.account, client_oid, symbol_id, params, price, qty))
+
+    async def cancel(self, client_oid: str) -> SendResult:
+        return await self.send(E.ORDER_CONTRACT, E.cancel_order_call(self.account, client_oid))
+
+    async def cancel_all(self, symbol_id: int) -> SendResult:
+        return await self.send(E.ORDER_CONTRACT, E.cancel_all_orders_call(self.account, symbol_id))
+
+    async def close_all(self, symbol_id: int) -> SendResult:
+        return await self.send(E.ORDER_CONTRACT, E.close_all_positions_call(self.account, symbol_id))
+
+    async def noop(self) -> SendResult:
+        return await self.send(E.ORDER_CONTRACT, E.noop_call())
+
+    async def set_leverage(self, symbol_id: int, leverage: int) -> SendResult:
+        return await self.send(E.USER_CONFIG_CONTRACT, E.update_leverage_call(self.account, symbol_id, leverage))
+
+    async def set_position_mode(self, mode: int) -> SendResult:
+        return await self.send(E.USER_CONFIG_CONTRACT, E.update_position_mode_call(self.account, mode))
+
+    async def receipt(self, tx_hash: str, timeout_s: float = 5.0, poll_s: float = 0.25) -> dict | None:
+        """Poll for the receipt (each poll costs RPC weight, so keep timeouts short)."""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            receipt = await self.http.rpc("eth_getTransactionReceipt", [tx_hash])
+            if receipt:
+                return receipt
+            if time.monotonic() >= deadline:
+                return None
+            await asyncio.sleep(poll_s)
+
+    async def failure_reason(self, tx_hash: str) -> str | None:
+        try:
+            result = await self.http.rpc("core_getTransactionFailure", [tx_hash])
+        except RpcError as exc:
+            return f"(could not read the reason: {exc.message[:120]})"
+        return (result or {}).get("message") if isinstance(result, dict) else None
+
+
+async def kill(sender: OrderSender, symbol_ids: list[int]) -> list[tuple[str, int, SendResult | Exception]]:
+    """PROMPT 4.9: for every symbol, cancelAllOrders and closeAllPositions, all at once.
+    Within a block cancels run before regular orders, and closeAllPositions sends market
+    reduce-only orders, so one block is usually enough. Callers confirm with REST."""
+    jobs = []
+    for symbol_id in symbol_ids:
+        jobs.append(("cancelAllOrders", symbol_id, sender.cancel_all(symbol_id)))
+        jobs.append(("closeAllPositions", symbol_id, sender.close_all(symbol_id)))
+    results = await asyncio.gather(*(job for _, _, job in jobs), return_exceptions=True)
+    return [(name, symbol_id, result) for (name, symbol_id, _), result in zip(jobs, results)]
+
+
+def _matches(row: dict, symbol_ids: dict[str, int] | None) -> bool:
+    if symbol_ids is None:  # every symbol
+        return True
+    return row.get("symbol") in symbol_ids or str(row.get("symbolId")) in {str(v) for v in symbol_ids.values()}
+
+
+def signed_position(row: dict) -> Decimal:
+    """holdQty with a sign: + long, - short (one-way mode reports the side in positionSide)."""
+    qty = Decimal(str(row.get("holdQty") or 0))
+    return -qty if str(row.get("positionSide", "")).lower() == "short" else qty
+
+
+async def account_is_flat(http: PopdexHttp, account: str, symbol_ids: dict[str, int] | None) -> tuple[bool, list, list]:
+    """REST (weight 5 + 5): no position and no open order on these symbols (None = any symbol).
+    Returns (flat, positions, open orders)."""
+    positions = await http.rest(f"/api/v1/account/{account}/positions") or []
+    orders = await http.rest(f"/api/v1/account/{account}/orders", {"category": "Futures"}) or []
+    live_positions = [p for p in positions if _matches(p, symbol_ids) and signed_position(p) != 0]
+    live_orders = [o for o in orders if _matches(o, symbol_ids)]
+    return not live_positions and not live_orders, live_positions, live_orders

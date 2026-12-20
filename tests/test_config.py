@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from popdex_taker.config import Config, ConfigError, load_config
+from popdex_taker.config import Config, ConfigError, apply_network, load_config
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -66,6 +66,25 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(cfg.strategy.threshold_for("BTCUSDT"), 10.0)
         self.assertEqual(cfg.binance_symbol("kPEPEUSDT"), "1000PEPEUSDT")
         self.assertEqual(cfg.binance_symbol("BTCUSDT"), "BTCUSDT")
+
+    def test_network_sets_every_popdex_address(self):
+        cfg = load_config(write_yaml("account:\n  network: testnet\n  address: '0x" + "ab" * 20 + "'\n"))
+        self.assertEqual(cfg.endpoints.popdex_rest, "https://testnet-api.popdex.xyz")
+        self.assertEqual(cfg.endpoints.popdex_ws, "wss://testnet-ws.popdex.xyz/v1/ws/public")
+        self.assertEqual(cfg.endpoints.popdex_rpc, "https://testnet-api.popdex.xyz/api/v1/web3/rpc")
+        self.assertEqual(cfg.endpoints.popdex_chain_id, 34952)
+        self.assertEqual(cfg.account.main, "0x" + "ab" * 20)
+        self.assertTrue(str(cfg.account.key_path()).endswith("agent_testnet.key"))
+        apply_network(cfg, "mainnet")
+        self.assertEqual(cfg.endpoints.popdex_rpc, "https://api.popdex.xyz/api/v1/web3/rpc")
+        self.assertEqual(cfg.endpoints.popdex_chain_id, 2184)
+        self.assertTrue(str(cfg.account.key_path()).endswith("agent_mainnet.key"))
+
+    def test_bad_account_values_are_rejected(self):
+        for text in ("account:\n  network: devnet\n", "account:\n  address: '0x123'\n",
+                     "account:\n  main_address: 'abc'\n"):
+            with self.assertRaises(ConfigError):
+                load_config(write_yaml(text))
 
 
 if __name__ == "__main__":

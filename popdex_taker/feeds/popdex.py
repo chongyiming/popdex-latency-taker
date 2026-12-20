@@ -1,7 +1,10 @@
-"""PopDEX public WebSocket: order book snapshots (books1/books5/books50) and public trades.
+"""PopDEX public WebSocket: order book snapshots (books1/books5/books50), public trades, and
+the account channels (order, fill, position) of one wallet address.
 
 One endpoint serves everything; it is receive-only (orders go on-chain). The server wants
-the text "ping" at least every 2 minutes and answers "pong"; we send it every 25 s.
+the text "ping" at least every 2 minutes and answers "pong". The recorder pings every 25 s;
+the trading program pings every 0.5 s, so a healthy connection is never silent for a second
+even when no book changes (rule 3.4 #5, option A).
 """
 
 from __future__ import annotations
@@ -10,11 +13,13 @@ from typing import Any, Callable
 
 from ..config import Config
 from ..util import dumps, loads
-from .models import PopdexBook, PopdexTrade
+from .models import AccountFill, AccountOrder, AccountPosition, PopdexBook, PopdexTrade
 from .ws import EventHandler, ReconnectingWS
 
 SUBSCRIBE_PAYLOAD_LIMIT = 4096  # bytes per subscribe message (PopDEX docs)
 BOOK_TOPICS = ("books1", "books5", "books50")
+ACCOUNT_TOPICS = ("order", "fill", "position")
+_ACCOUNT_MODELS = {"order": AccountOrder, "fill": AccountFill, "position": AccountPosition}
 
 
 def subscribe_messages(symbols: list[str], topics: list[str], category: str = "Futures") -> list[str]:
@@ -34,6 +39,15 @@ def subscribe_messages(symbols: list[str], topics: list[str], category: str = "F
     return messages
 
 
+def account_subscribe_message(wallet: str, topics: list[str]) -> str:
+    return dumps({"op": "subscribe", "args": [{"walletId": wallet, "topic": t} for t in topics]})
+
+
+def ack_key(arg: dict) -> tuple[str, str]:
+    """(topic, symbol) for market channels, (topic, wallet in lower case) for account channels."""
+    return str(arg.get("topic")), str(arg.get("symbol") or (arg.get("walletId") or "").lower())
+
+
 def _int(value: Any) -> int | None:
     try:
         return int(value)
@@ -43,7 +57,7 @@ def _int(value: Any) -> int | None:
 
 def parse_message(raw: Any, recv_us: int) -> tuple[str, Any]:
     """Classify one message. Returns (kind, payload), kind being one of:
-    pong, book, trades, ack, error, other."""
+    pong, book, trades, order, fill, position (payload: a list), ack, error, other."""
     if raw in ("pong", b"pong"):
         return "pong", None
     msg = loads(raw)
@@ -84,6 +98,17 @@ def parse_message(raw: Any, recv_us: int) -> tuple[str, Any]:
             for t in msg.get("data") or []
         ]
         return "trades", trades
+    if topic in ACCOUNT_TOPICS:
+        model = _ACCOUNT_MODELS[topic]
+        block, push_ts = _int(msg.get("blockNumber")), _int(msg.get("ts"))
+        rows = msg.get("data") or []
+        if isinstance(rows, dict):
+            rows = [rows]
+        parsed = [model.from_push(r, block, push_ts, recv_us) for r in rows if isinstance(r, dict)]
+        if topic == "position":
+            for row in parsed:
+                row.action = msg.get("action")
+        return topic, parsed
     return "other", msg
 
 
@@ -96,14 +121,22 @@ class PopdexPublicFeed:
         on_book: Callable[[PopdexBook], None] | None = None,
         on_trades: Callable[[list[PopdexTrade]], None] | None = None,
         on_event: EventHandler | None = None,
+        *,
+        wallet: str | None = None,
+        account_topics: list[str] | tuple[str, ...] = (),
+        on_account: Callable[[str, list], None] | None = None,
         **ws_options: Any,
     ) -> None:
         self.symbols = list(symbols)
         self.topics = list(topics)
         self.on_book = on_book
         self.on_trades = on_trades
+        self.wallet = wallet
+        self.account_topics = list(account_topics) if wallet else []
+        self.on_account = on_account
         self.last_block: int | None = None
         self.pending_acks: set[tuple[str, str]] = set()
+        self.subscribed = False
         # Books are pushed only when they change, so a quiet symbol can be silent for a long
         # time. Our "ping" every 25 s gets a "pong", so a live connection is never silent for
         # more than about 25 s: 60 s of silence means the connection is dead.
@@ -120,9 +153,13 @@ class PopdexPublicFeed:
         )
 
     async def _on_open(self, ws) -> None:
+        self.subscribed = False
         self.pending_acks = {(t, s) for s in self.symbols for t in self.topics}
+        self.pending_acks |= {(t, self.wallet.lower()) for t in self.account_topics}
         for text in subscribe_messages(self.symbols, self.topics):
             await ws.send(text)
+        if self.account_topics:
+            await ws.send(account_subscribe_message(self.wallet, self.account_topics))
 
     def _on_message(self, raw: Any, recv_us: int) -> None:
         kind, payload = parse_message(raw, recv_us)
@@ -134,12 +171,16 @@ class PopdexPublicFeed:
         elif kind == "trades":
             if payload and self.on_trades is not None:
                 self.on_trades(payload)
+        elif kind in ACCOUNT_TOPICS:
+            if payload and self.on_account is not None:
+                self.on_account(kind, payload)
         elif kind == "ack":
-            key = (payload.get("topic"), payload.get("symbol"))
+            key = ack_key(payload)
             if key in self.pending_acks:
                 self.pending_acks.discard(key)
                 if not self.pending_acks:
-                    self.ws.emit("subscribed", channels=len(self.symbols) * len(self.topics))
+                    self.subscribed = True
+                    self.ws.emit("subscribed", channels=len(self.symbols) * len(self.topics) + len(self.account_topics))
         elif kind == "error":
             self.ws.emit("server_error", message=str(payload)[:300])
 

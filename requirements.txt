@@ -1,4 +1,10 @@
-# Python 3.11 or newer (tested locally on 3.14.2; Python 3.12 is recommended on AWS).
+# Python 3.11 or newer. The server (AWS) runs Python 3.12.
 websockets==16.0
 PyYAML==6.0.3
 uvloop==0.22.1 ; sys_platform != "win32"
+aiohttp==3.14.5
+pycryptodome==4.8.0
+orjson==3.13.0
+# Signs with the agent key; needed on the server only. It has no ready-made package for
+# Python 3.14 yet, so it is skipped there: the wallet tool on your own computer works without it.
+coincurve==21.0.0 ; python_version < "3.14"

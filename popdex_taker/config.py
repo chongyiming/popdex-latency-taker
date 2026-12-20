@@ -7,6 +7,7 @@ back to a default.
 from __future__ import annotations
 
 import dataclasses
+import re
 import types
 import typing
 from dataclasses import dataclass, field
@@ -16,6 +17,15 @@ from typing import Any
 import yaml
 
 POPDEX_TOPICS = ("books1", "books5", "books50", "publicTrade")
+
+# PopDEX addresses per network (PopDEX docs). account.network picks one set.
+NETWORKS = {
+    "mainnet": {"popdex_ws": "wss://ws.popdex.xyz/v1/ws/public", "popdex_rest": "https://api.popdex.xyz",
+                "popdex_rpc": "https://api.popdex.xyz/api/v1/web3/rpc", "popdex_chain_id": 2184},
+    "testnet": {"popdex_ws": "wss://testnet-ws.popdex.xyz/v1/ws/public", "popdex_rest": "https://testnet-api.popdex.xyz",
+                "popdex_rpc": "https://testnet-api.popdex.xyz/api/v1/web3/rpc", "popdex_chain_id": 34952},
+}
+ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
 
 @dataclass
@@ -114,6 +124,21 @@ class LiveConfig:
 
 
 @dataclass
+class AccountConfig:
+    network: str = "mainnet"  # mainnet or testnet: sets every PopDEX address in endpoints
+    address: str | None = None  # the account the agent trades for (a sub-account or a wallet)
+    main_address: str | None = None  # the wallet that approved the agent; empty = same as address
+    agent_key_file: str = "~/.popdex-taker/agent_{network}.key"
+
+    def key_path(self) -> Path:
+        return Path(self.agent_key_file.format(network=self.network)).expanduser()
+
+    @property
+    def main(self) -> str | None:
+        return self.main_address or self.address
+
+
+@dataclass
 class Config:
     use_uvloop: bool = True
     endpoints: Endpoints = field(default_factory=Endpoints)
@@ -124,6 +149,7 @@ class Config:
     risk: RiskConfig = field(default_factory=RiskConfig)
     fees: FeesConfig = field(default_factory=FeesConfig)
     live: LiveConfig = field(default_factory=LiveConfig)
+    account: AccountConfig = field(default_factory=AccountConfig)
 
     def binance_symbol(self, popdex_symbol: str) -> str:
         """Binance name of a PopDEX symbol (the same name unless symbol_map says otherwise)."""
@@ -208,6 +234,12 @@ def validate(cfg: Config) -> None:
         problems.append(f"record.popdex_topics has unknown topics {bad_topics}")
     if cfg.live.enabled and r.daily_loss_limit_usd is None:
         problems.append("live.enabled needs risk.daily_loss_limit_usd")
+    if cfg.account.network not in NETWORKS:
+        problems.append(f"account.network must be one of {sorted(NETWORKS)}")
+    for key in ("address", "main_address"):
+        value = getattr(cfg.account, key)
+        if value is not None and not ADDRESS_RE.match(value):
+            problems.append(f"account.{key} must be 0x and 40 hex characters")
     if problems:
         raise ConfigError("; ".join(problems))
 
@@ -221,4 +253,15 @@ def load_config(path: str | Path | None) -> Config:
             raise ConfigError("the config file must be a mapping of sections")
     cfg = _build(Config, data, "")
     validate(cfg)
+    apply_network(cfg)
     return cfg
+
+
+def apply_network(cfg: Config, network: str | None = None) -> None:
+    """Point every PopDEX address at the chosen network (default: account.network)."""
+    if network is not None:
+        cfg.account.network = network
+    if cfg.account.network not in NETWORKS:
+        raise ConfigError(f"unknown network {cfg.account.network!r}")
+    for key, value in NETWORKS[cfg.account.network].items():
+        setattr(cfg.endpoints, key, value)

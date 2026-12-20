@@ -1,6 +1,7 @@
 # PopDEX 延迟吃单程序
 
-按 [PROMPT.md](PROMPT.md) 开发。现在完成的是 **M1：测速 + 录数据**。这一步只读行情，不需要密钥，也不会下单。
+按 [PROMPT.md](PROMPT.md) 开发。已完成：**M1 测速 + 录数据**（只读）、**M3 下单模块和工具**（代理密钥、授权、下单检查、一键平仓）。
+按你的决定跳过了 M2（回测和只看信号不下单的 shadow）。策略和 live 模式（M4）还没写。
 
 ## 安装
 
@@ -13,7 +14,7 @@ pip install -r requirements.txt
 python -m unittest discover -s tests -t .
 ```
 
-## 四个命令
+## 只读命令
 
 ```bash
 python -m popdex_taker symbols                 # 列出 PopDEX 品种参数（tick、lot、最小数量）
@@ -21,6 +22,19 @@ python -m popdex_taker probe --duration 600    # 测延迟，报告存到 report
 python -m popdex_taker record                  # 一直录数据，Ctrl-C 或 SIGTERM 停止
 python -m popdex_taker summary --date 2026-12-20   # 检查录下的数据：缺口、断线、速率
 ```
+
+## 交易相关命令（步骤见 [docs/LIVE.md](docs/LIVE.md)）
+
+```bash
+# 在服务器上（用代理密钥）
+python -m popdex_taker agent new | show | status | revoke-self
+python -m popdex_taker check [--symbol BTCUSDT]    # 最小数量真实下单，检查各环节并计时
+python -m popdex_taker kill [--all]                # 撤掉所有挂单、平掉所有仓位
+# 在你自己的电脑上（浏览器钱包签名）
+python -m popdex_taker wallet approve-agent | revoke-agent | extend-agent | create-subaccount | to-subaccount | from-subaccount
+```
+
+命令前加 `--network testnet` 就用测试网；也可以在配置的 `account.network` 里写。
 
 - 默认读 `config/local.yaml`，没有就读 `config/example.yaml`。要改参数，复制一份 `config/local.yaml` 再改；也可以用 `--config` 指定。
 - AWS 东京的部署步骤见 [docs/SETUP.md](docs/SETUP.md)：代码放在私有 GitHub 仓库，机器上 `git clone` 后运行 `bash deploy/setup_ec2.sh` 就装好了。
@@ -53,16 +67,24 @@ popdex_taker/
   tools/latency_probe.py   测速
   tools/record_summary.py  检查录下的数据
   tools/netinfo.py     握手、HTTP 往返、时钟、EC2 可用区
+  chain/encode.py      订单参数、合约调用编码、回执事件解码（对过 PopDEX 文档的样例）
+  chain/signer.py      代理密钥、交易签名（EIP-155）、主钱包签名（EIP-712，0x7f 交易）
+  chain/client.py      REST 和 RPC：读限频头，429 停下等待，403 停止
+  chain/orders.py      下单、撤单、平仓、kill、对账
+  tools/trading.py     agent、kill 命令
+  tools/order_check.py check 命令
+  tools/wallet.py      wallet 命令（本机签名页面）
 config/example.yaml    全部参数（PROMPT.md 第 10 节）
 deploy/                AWS 一键安装（setup_ec2.sh）、启动录制服务（start_recorder.sh）、systemd 服务文件
 docs/                  部署说明、文档核对
-tests/                 单元测试（包括用本机假服务器跑的端到端测试）
+tests/                 单元测试（包括用本机假服务器跑的端到端测试；tests/fake_popdex.py 是假的 PopDEX）
 ```
 
-和 PROMPT.md 第 9 节的建议结构相比：代码放在 `popdex_taker/` 包里而不是 `src/`，工具做成子命令（`python -m popdex_taker probe`），这样导入更简单。策略、风控、下单模块在 M2、M3 加入。
+和 PROMPT.md 第 9 节的建议结构相比：代码放在 `popdex_taker/` 包里而不是 `src/`，下单模块叫 `chain/`（不是 `exec/`），工具做成子命令（`python -m popdex_taker probe`），这样导入更简单。策略、风控在 M4 加入。
 
 ## 安全
 
-- M1 不需要密钥，不发交易。
-- 以后的密钥只从环境变量或权限 600 的本地文件读取，不打印、不写日志、不进 git（`.gitignore` 已排除）。
+- 代理密钥只从权限 600 的本地文件读取（别人能读就拒绝），不打印、不写日志、不进 git（`.gitignore` 已排除）。
+- 主钱包私钥不进程序：主钱包的操作在你自己电脑的浏览器钱包里签名。
+- 所有订单都开自成交保护（stpMode = CancelTaker）。
 - 只访问官方接口：`api.popdex.xyz`、`ws.popdex.xyz`、币安 `fstream.binance.com` 和 `fapi.binance.com`。遇到 403 或 Cloudflare 人机验证就停下，不重试、不绕过；遇到 429 按 Retry-After 等待。

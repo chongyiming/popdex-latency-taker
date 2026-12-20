@@ -83,3 +83,18 @@
 
    最大杠杆不在品种参数里，要查 Futures Tier 接口（M3 前查）。子账户的 VIP 等级是不是按整个统一账户算，文档没说清楚；开户后可以用 Get Symbol Fee Rate 接口直接查自己的实际费率。
 8. **币安合约的推送地址有没有变？** 变了，见第 1 节。
+
+## 4. M3 核对（2026-12-20）
+
+- 文档的 EIP-712 完整样例（domainSeparator、签名哈希、签名者、0x7f 原始交易、交易哈希）和 `placeOrder` 编码，我们的代码逐字节对上。普通交易签名和 eth-account 库的结果一样。都写进了 `tests/test_chain.py`。
+- 文档 curl 例子里的普通交易：nonce 写成 0x80，签名却是 EIP-155 标准样例（nonce 9）的签名。只是文档例子的小错，不影响我们。
+- 第 3.4 节第 5 条按你选的 A 改：PopDEX 连接每 0.5 秒发一次 "ping"，收到 "pong" 也算收到消息。`check` 已经这样用，M4 的 live 也会这样用。
+- 代理可以撤销自己（Account 合约文档：调用者可以是主钱包或代理本身），所以有 `agent revoke-self`。
+- 代理管理现在没有网页界面，所以写了本机签名页面（`wallet` 命令）。
+- 持仓模式的写法不统一：REST 例子是 `Hedge`，WebSocket 说明写 `OneWay`，程序都认。
+- 下面这些只能在测试网实际跑 `check` 才知道，报告里会记录：
+  1. 子账户的 REST 查询和账户推送，用子账户地址是否正常（第 3 节第 1 问）。
+  2. `noop` 扣不扣写入额度（第 3 节第 5 问；`check` 记录 noop 前后的 `X-RateLimit-WriteQuota`）。
+  3. `eth_estimateGas` 的实际数字；我们用估算值的 2 倍作 gas limit。
+  4. 下单到第一条订单推送、到上链的实际时间。
+  5. IOC 没成交时订单推送的状态名（我们按 Cancelled 处理，也认 Rejected 等结束状态）。

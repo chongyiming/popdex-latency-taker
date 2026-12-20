@@ -1,11 +1,19 @@
-"""Command line:
+"""Command line (add --network testnet before the command to use the testnet):
 
+Read-only (no keys, no transactions):
     python3 -m popdex_taker record   [--duration S] [--data-dir DIR] [--symbols A,B]
     python3 -m popdex_taker probe    [--duration S] [--rpc-hz N] [--symbols A,B] [--no-http]
     python3 -m popdex_taker summary  [--data-dir DIR] [--date YYYY-MM-DD]
     python3 -m popdex_taker symbols  [--all]
 
-All of these are read-only: no keys, no transactions.
+On the server, with the agent key (see docs/LIVE.md):
+    python3 -m popdex_taker agent new | show | status | revoke-self
+    python3 -m popdex_taker check    [--symbol BTCUSDT] [--yes]     real orders of the smallest size
+    python3 -m popdex_taker kill     [--all] [--symbols A,B] [--yes] cancel all orders, close all positions
+
+On your own computer, signed by your browser wallet:
+    python3 -m popdex_taker wallet approve-agent | revoke-agent | extend-agent | create-subaccount
+                                   | to-subaccount | from-subaccount
 """
 
 from __future__ import annotations
@@ -17,7 +25,7 @@ import sys
 import time
 from pathlib import Path
 
-from .config import Config, ConfigError, load_config
+from .config import NETWORKS, Config, ConfigError, apply_network, load_config
 
 log = logging.getLogger("popdex_taker")
 
@@ -60,8 +68,9 @@ def _setup_logging(verbose: bool) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="python3 -m popdex_taker", description="PopDEX latency taker, M1 tools")
+    parser = argparse.ArgumentParser(prog="python3 -m popdex_taker", description="PopDEX latency taker")
     parser.add_argument("--config", help="YAML config (default: config/local.yaml, else config/example.yaml)")
+    parser.add_argument("--network", choices=sorted(NETWORKS), help="override account.network in the config")
     parser.add_argument("-v", "--verbose", action="store_true", help="debug logging")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -84,6 +93,31 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("symbols", help="print PopDEX symbol rules (tick size, lot size, minimums)")
     p.add_argument("--all", action="store_true", help="every futures symbol, not only record.symbols")
+
+    p = sub.add_parser("agent", help="the agent key on this server: new, show, status, revoke-self")
+    p.add_argument("action", choices=["new", "show", "status", "revoke-self"])
+    p.add_argument("--yes", action="store_true", help="revoke-self without asking")
+
+    p = sub.add_parser("check", help="real orders of the smallest size to check everything works")
+    p.add_argument("--symbol", default="BTCUSDT")
+    p.add_argument("--yes", action="store_true", help="do not ask before the first order")
+
+    p = sub.add_parser("kill", help="cancel all orders and close all positions of account.address")
+    p.add_argument("--all", action="store_true", help="every symbol (default: strategy.symbols)")
+    p.add_argument("--symbols", help="comma-separated PopDEX symbols")
+    p.add_argument("--yes", action="store_true", help="do not ask")
+
+    p = sub.add_parser("wallet", help="main-wallet actions signed in your browser (run on your own computer)")
+    p.add_argument("action", choices=["approve-agent", "revoke-agent", "extend-agent", "create-subaccount",
+                                      "to-subaccount", "from-subaccount"])
+    p.add_argument("--agent", help="agent address (from: agent show)")
+    p.add_argument("--account", help="approve-agent: the sub-account the agent may trade (default: the wallet itself)")
+    p.add_argument("--sub", help="to-/from-subaccount: the sub-account")
+    p.add_argument("--amount", help="to-/from-subaccount: USDT amount")
+    p.add_argument("--days", type=float, default=30.0, help="approve-/extend-agent: days until it expires (default 30)")
+    p.add_argument("--name", default="popdex-taker", help="approve-agent: agent name, unique per account")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--no-browser", action="store_true", help="only print the link")
     return parser
 
 
@@ -96,7 +130,12 @@ def main(argv: list[str] | None = None) -> int:
     except (ConfigError, OSError) as exc:
         print(f"config error ({path}): {exc}", file=sys.stderr)
         return 2
-    log.info("config: %s", path or "built-in defaults")
+    if args.network:
+        apply_network(cfg, args.network)
+    log.info("config: %s (network %s)", path or "built-in defaults", cfg.account.network)
+
+    if args.command in ("agent", "check", "kill", "wallet"):
+        return _trading_command(cfg, args)
 
     if args.command == "record":
         from .modes.record import run_record
@@ -147,6 +186,57 @@ def main(argv: list[str] | None = None) -> int:
                   f"{plain(s.lot_size):>10}{plain(s.min_qty):>10}{plain(s.min_notional):>12}")
         return 0
     return 1
+
+
+def _trading_command(cfg: Config, args: argparse.Namespace) -> int:
+    from .chain.client import Blocked, RateLimited, RestError, RpcError
+    from .tools.trading import ToolError
+
+    try:
+        if args.command == "agent":
+            from .tools import trading
+
+            if args.action == "new":
+                return trading.agent_new(cfg)
+            if args.action == "show":
+                return trading.agent_show(cfg)
+            if args.action == "status":
+                return trading.agent_status(cfg)
+            return trading.agent_revoke_self(cfg, args.yes)
+
+        if args.command == "check":
+            from .tools.order_check import run_check
+
+            return run_async(cfg, run_check(cfg, args.symbol.upper(), args.yes))
+
+        if args.command == "kill":
+            from .tools.trading import confirm, run_kill
+
+            symbols = _symbols(args.symbols) or cfg.strategy.symbols
+            what = "所有品种" if args.all else ", ".join(symbols)
+            print(f"kill：撤掉 {cfg.account.address} 在 {what} 的所有挂单，并按市价平掉仓位（{cfg.account.network}）")
+            if not args.yes and not confirm("输入 yes 确认："):
+                print("已取消。")
+                return 1
+            return run_async(cfg, run_kill(cfg, symbols, args.all))
+
+        from .tools.wallet import ActionError, WalletAction, run_wallet_action
+
+        try:
+            action = WalletAction(cfg, args.action, agent=args.agent, account=args.account, sub=args.sub,
+                                  amount=args.amount, days=args.days, name=args.name)
+        except ActionError as exc:
+            raise ToolError(str(exc)) from None
+        return run_wallet_action(cfg, action, port=args.port, open_browser=not args.no_browser)
+    except ToolError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return 2
+    except (RateLimited, Blocked) as exc:
+        print(f"❌ 被 PopDEX 限流或拦截，已停止：{exc}", file=sys.stderr)
+        return 3
+    except (RestError, RpcError, PermissionError, OSError) as exc:
+        print(f"❌ {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 3
 
 
 if __name__ == "__main__":
