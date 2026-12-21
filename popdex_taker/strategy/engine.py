@@ -588,7 +588,7 @@ class Engine:
 
     def on_equity(self, equity: Decimal) -> None:
         if self.risk.note_equity(equity):
-            self._stop("daily_loss", f"今天的盈亏 {self.risk.day_pnl()} USD，达到每日亏损上限 {self.risk.loss_limit}："
+            self._stop("daily_loss", f"今天的盈亏 {self.risk.day_pnl()} USDT，达到每日亏损上限 {self.risk.loss_limit}："
                                      "撤单、全平、停止。确认后删掉 HALT 文件才能再启动", halt=True)
 
     # ---- the clock ----

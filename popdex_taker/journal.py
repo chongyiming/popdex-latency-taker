@@ -38,9 +38,10 @@ def utc_day(t_us: int) -> str:
 
 
 class Journal:
-    def __init__(self, directory: str | Path, prefix: str = "live") -> None:
+    def __init__(self, directory: str | Path, prefix: str = "live", tags: dict | None = None) -> None:
         self.dir = Path(directory)
         self.prefix = prefix
+        self.tags = dict(tags or {})  # added to every row, e.g. {"net": "testnet"}
         self.rows_written = 0
         self._rows: list[dict] = []
 
@@ -50,6 +51,8 @@ class Journal:
     def write(self, row: dict) -> None:
         if "t" not in row:
             row["t"] = now_us()
+        for key, value in self.tags.items():
+            row.setdefault(key, value)
         self._rows.append(row)
 
     def flush(self) -> None:

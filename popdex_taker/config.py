@@ -121,8 +121,8 @@ class FeesConfig:
 @dataclass
 class LiveConfig:
     enabled: bool = False
-    log_dir: str = "logs"  # live_YYYY-MM-DD.jsonl: every signal, order, trade and alert
-    state_dir: str = "state"  # the HALT file and the start-of-day equity
+    log_dir: str = "logs"  # live_YYYY-MM-DD.jsonl: every signal, order, trade and alert (rows tagged "net")
+    state_dir: str = "state"  # the HALT file and the start-of-day USDT equity (one file per network)
 
 
 @dataclass

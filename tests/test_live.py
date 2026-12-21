@@ -1,5 +1,6 @@
 """live mode end to end against the fake Binance and the fake PopDEX (127.0.0.1 only):
-start-up gates, one full trade, the stop with cancelAll + closeAll, the daily loss HALT."""
+start-up gates, one full trade, the stop with cancelAll + closeAll, the daily loss HALT
+(counted in USDT, one start-of-day file per network), and the report per network."""
 
 import asyncio
 import contextlib
@@ -14,10 +15,10 @@ from pathlib import Path
 from popdex_taker.chain import encode as E
 from popdex_taker.chain.signer import AgentKey
 from popdex_taker.config import apply_network, load_config
-from popdex_taker.journal import read_journal
-from popdex_taker.modes.live import LiveRunner, halt_path, preflight, write_halt
+from popdex_taker.journal import Journal, read_journal, utc_day
+from popdex_taker.modes.live import LiveRunner, halt_path, preflight, start_equity, usdt_equity, write_halt
 from popdex_taker.symbols import parse_symbols
-from popdex_taker.tools.report import build_report, format_report
+from popdex_taker.tools.report import build_report, format_report, report_for_day
 from popdex_taker.tools.trading import ToolError
 from popdex_taker.util import dumps
 from tests.fake_binance import FakeBinance
@@ -67,6 +68,63 @@ class PreflightTest(unittest.TestCase):
         self.assertIn("live.enabled", self.refused())
 
 
+class DayEquityTest(unittest.TestCase):
+    """The daily loss counts USDT, with one start-of-day file per network."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = load_config(None)
+        self.cfg.live.state_dir = str(Path(self.tmp.name) / "state")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_usdt_equity_is_read_not_the_usd_equity(self):
+        overview = {"accountEquity": "499.72", "balances": [
+            {"token": "BTC", "equity": "0.1"}, {"token": "USDT", "equity": "499.97675", "usdExchangeRate": "0.9994"}]}
+        self.assertEqual(usdt_equity(overview), Decimal("499.97675"))
+        self.assertIsNone(usdt_equity({"accountEquity": "499.72"}))
+        self.assertIsNone(usdt_equity(None))
+
+    def test_start_equity_is_kept_per_network(self):
+        day = "2026-12-21"
+        state = Path(self.cfg.live.state_dir)
+        state.mkdir(parents=True)
+        (state / f"day_{day}.json").write_text(json.dumps({"day": day, "start_equity": "499.65"}))  # old file, USD
+        self.cfg.account.network = "testnet"
+        self.assertEqual(start_equity(self.cfg, day, Decimal("499.98")), Decimal("499.98"))
+        self.assertEqual(start_equity(self.cfg, day, Decimal("480")), Decimal("499.98"))  # a restart keeps it
+        self.cfg.account.network = "mainnet"
+        self.assertEqual(start_equity(self.cfg, day, Decimal("1000")), Decimal("1000"))
+        saved = json.loads((state / f"day_testnet_{day}.json").read_text())
+        self.assertEqual((saved["network"], saved["token"], saved["start_equity"]), ("testnet", "USDT", "499.98"))
+
+
+class ReportNetworkTest(unittest.TestCase):
+    """report counts only the rows of the configured network."""
+
+    def test_rows_of_the_other_network_are_left_out(self):
+        t = 1797820000000000
+        day = utc_day(t)
+        with tempfile.TemporaryDirectory() as tmp:
+            old = {"type": "signal", "symbol": "ETHUSDT", "decision": "enter", "t": t}  # written before the tag
+            (Path(tmp) / f"live_{day}.jsonl").write_text(json.dumps(old) + "\n")
+            for net in ("testnet", "mainnet", "mainnet"):
+                journal = Journal(tmp, tags={"net": net})
+                journal.write({"type": "signal", "symbol": "ETHUSDT", "decision": "enter", "t": t + 1})
+                journal.flush()
+            testnet = report_for_day(tmp, day, "testnet")[1]
+            mainnet = report_for_day(tmp, day, "mainnet")[1]
+            everything = report_for_day(tmp, day)[1]
+        self.assertEqual((testnet["signals"], testnet["other_network_rows"]), (2, 2))
+        self.assertEqual((mainnet["signals"], mainnet["other_network_rows"]), (2, 2))
+        self.assertEqual((everything["signals"], everything["other_network_rows"]), (4, 0))
+        text = format_report(mainnet, day, "mainnet")
+        self.assertIn("mainnet", text.splitlines()[0])
+        self.assertIn("另有 2 行是 testnet 的记录", text)
+        self.assertIn("--network testnet report", text)
+
+
 @unittest.skipIf(coincurve is None, "coincurve is not installed")
 class LiveTest(unittest.TestCase):
     def setUp(self):
@@ -76,6 +134,7 @@ class LiveTest(unittest.TestCase):
         self.key.save(base / "agent_testnet.key")
         self.account = "0x" + "ab" * 20
         self.pd = FakePopdex(self.key.address, self.account).start()
+        self.pd.usdt_rate = Decimal("0.9994")  # the USD equity is 99.94; the daily loss must use the 100 USDT
         self.pd.set_book("BTCUSDT", [["88000", "1"]], [["88010", "1"]])
         self.bn = FakeBinance().start()
         self.bn.set_quote("BTCUSDT", "88000", "88010")
@@ -159,6 +218,10 @@ class LiveTest(unittest.TestCase):
         orders = [r for r in rows if r["type"] == "order"]
         self.assertTrue(all(o["tx"] and o["rpc_ms"] is not None for o in orders))
         self.assertTrue(rows[-1]["flat"])
+        self.assertTrue(all(r["net"] == "testnet" for r in rows))
+        day = next(r for r in rows if r["type"] == "day")
+        self.assertEqual((day["start_equity"], day["equity"]), ("100.00", "100.00"))  # USDT, not the USD 99.94
+        self.assertIn("今天开始时 USDT 权益 100.00", "\n".join(self.lines))
 
         report = build_report(rows)
         self.assertEqual((report["entries"], report["filled_trades"], report["fill_rate"]), (1, 1, 1.0))
@@ -182,7 +245,10 @@ class LiveTest(unittest.TestCase):
         self.assertTrue(halt_path(self.cfg).exists())
         self.assertIn("closeAllPositions", self.pd.calls)
         day_files = list(Path(self.cfg.live.state_dir).glob("day_*.json"))
-        self.assertEqual(json.loads(day_files[0].read_text())["start_equity"], "100.00")
+        self.assertEqual(len(day_files), 1)
+        self.assertTrue(day_files[0].name.startswith("day_testnet_"))
+        saved = json.loads(day_files[0].read_text())
+        self.assertEqual((saved["token"], saved["start_equity"]), ("USDT", "100.00"))
         with self.assertRaises(ToolError) as ctx, contextlib.redirect_stdout(io.StringIO()):
             preflight(self.cfg, True, self.account)
         self.assertIn("HALT", str(ctx.exception))

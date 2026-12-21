@@ -59,7 +59,7 @@ risk:
   max_pos_notional_usd: null  # 不填 = 每笔上限 × 2（补发可能两笔都成交）
   max_gross_notional_usd: null # 不填 = 每笔上限 × 3（所有品种合计）
   leverage: 3
-  daily_loss_limit_usd: null  # 开 live 前必须填
+  daily_loss_limit_usd: null  # 开 live 前必须填；按子账户的 USDT 权益（余额 + 浮动盈亏）算，单位 USDT
   markout_guard_n: 30         # 自动关品种看最近几笔
   markout_horizon_s: 5
   reject_limit: 10            # 60 秒内被拒超过这么多次就暂停
@@ -77,8 +77,8 @@ fees:
 # ---- 实盘开关：只能由你自己改成 true ----
 live:
   enabled: false              # 实盘开关：只有你自己改成 true；还要在命令里加 --live
-  log_dir: logs               # 每天一个 live_YYYY-MM-DD.jsonl：信号、订单、交易、提醒
-  state_dir: state            # HALT 文件（每日亏损停机后要手动删掉）和当天开始时的权益
+  log_dir: logs               # 每天一个 live_YYYY-MM-DD.jsonl：信号、订单、交易、提醒（每行标了 net：testnet/mainnet）
+  state_dir: state            # HALT 文件（每日亏损停机后要手动删掉）和当天开始时的 USDT 权益（测试网、主网分开存）
 
 # ---- 交易账户（M3 起用到）----
 account:

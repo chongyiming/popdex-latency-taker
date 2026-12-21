@@ -85,7 +85,8 @@ class FakePopdex:
         self.bid, self.ask = Decimal(bid), Decimal(ask)
         self.books: dict[str, dict[str, list[list[Decimal]]]] = {}  # set_book(): IOCs walk these levels
         self.book_subs: list[tuple[web.WebSocketResponse, str]] = []  # (socket, symbol) on books5
-        self.equity = Decimal("100.00")
+        self.equity = Decimal("100.00")  # the USDT equity (balance + unrealized PnL)
+        self.usdt_rate = Decimal("1")  # the USD price of USDT: accountEquity = equity × usdt_rate
         self.positions: dict[str, Decimal] = {}
         self.position_mode = "Hedge"
         self.leverage = {"BTCUSDT": 20, "ETHUSDT": 20}
@@ -216,7 +217,10 @@ class FakePopdex:
         return self._ok(request, [])
 
     async def h_overview(self, request):
-        return self._ok(request, {"accountEquity": str(self.equity), "availableMargin": "90.00"})
+        usd = (self.equity * self.usdt_rate).quantize(Decimal("0.01"))
+        return self._ok(request, {"accountEquity": str(usd), "availableMargin": "90.00", "balances": [
+            {"token": "USDT", "tokenId": "1", "equity": str(self.equity), "balance": str(self.equity),
+             "usdValue": str(self.equity * self.usdt_rate), "usdExchangeRate": str(self.usdt_rate)}]})
 
     async def h_mode(self, request):
         return self._ok(request, {"positionMode": self.position_mode})

@@ -7,8 +7,9 @@
 - X-RateLimit-WriteQuota below write_quota_reserve: exits only; quota used up (-32001/-32002):
   exits only, and writes wait 10 s (PopDEX lets a write through 10 s after the last one)
 - HTTP 429: nothing is sent until Retry-After has passed
-- daily loss (account equity now minus at the start of the UTC day, so fees and open
-  positions count): stop, and the runner writes the HALT file
+- daily loss (the account's USDT equity now minus at the first start of the UTC day, so fees
+  and open positions count; in USDT because the USD equity also moves with the USDT price):
+  stop, and the runner writes the HALT file
 """
 
 from __future__ import annotations

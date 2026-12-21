@@ -151,15 +151,24 @@ def build_report(rows: list[dict]) -> dict:
     }
 
 
-def report_for_day(log_dir: str | Path, day: str | None = None) -> tuple[Path, dict]:
+def report_for_day(log_dir: str | Path, day: str | None = None,
+                   network: str | None = None) -> tuple[Path, dict]:
+    """One UTC day of the live log; with network, only the rows of that network's runs."""
     day = day or utc_day(now_us())
     path = Path(log_dir) / f"live_{day}.jsonl"
     if not path.exists():
         raise FileNotFoundError(f"没有这一天的日志：{path}")
-    return path, build_report(list(read_journal(path)))
+    all_rows = list(read_journal(path))
+    rows = all_rows
+    if network:
+        # rows written before the "net" tag existed (up to 2026-12-21) all came from testnet runs
+        rows = [r for r in all_rows if r.get("net", "testnet") == network]
+    report = build_report(rows)
+    report["other_network_rows"] = len(all_rows) - len(rows)
+    return path, report
 
 
-def format_report(rep: dict, day: str) -> str:
+def format_report(rep: dict, day: str, network: str | None = None) -> str:
     def sp(d: dict | None, unit: str = "") -> str:
         if not d:
             return "—"
@@ -167,11 +176,14 @@ def format_report(rep: dict, day: str) -> str:
                 f"最大 {d['max']:g}{unit}（{d['n']} 个）")
 
     t = rep["total"]
+    other = "testnet" if network == "mainnet" else "mainnet"
     lines = [
-        f"== live 日报 {day}（UTC） ==",
+        f"== live 日报 {day}（UTC{'，' + network if network else ''}） ==",
+        *([f"（这一天另有 {rep['other_network_rows']} 行是 {other} 的记录；要看的话：python3 -m popdex_taker "
+           f"--network {other} report --date {day}）"] if rep.get("other_network_rows") else []),
         f"信号 {rep['signals']}；开仓 {rep['entries']}（补发 {rep['resends']}）；成交 {rep['filled_trades']}，"
         f"没成交 {rep['missed_trades']}；成交率 {rep['fill_rate'] if rep['fill_rate'] is not None else '—'}",
-        f"扣费后盈亏 {t['pnl_usd']:+.4f} USD（手续费 {t['fees_usd']:.4f}，开仓金额 {t['entry_volume_usd']:.0f}，"
+        f"扣费后盈亏 {t['pnl_usd']:+.4f} USDT（手续费 {t['fees_usd']:.4f}，开仓金额 {t['entry_volume_usd']:.0f}，"
         f"赚钱的 {t['wins']}/{t['trades']}）" + (f"；另有 {rep['pnl_unknown_trades']} 笔盈亏不全" if rep['pnl_unknown_trades'] else ""),
         f"每笔扣费后 bp：{sp(t['pnl_bp'])}",
         "",

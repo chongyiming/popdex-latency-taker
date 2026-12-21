@@ -154,11 +154,11 @@ def main(argv: list[str] | None = None) -> int:
         from .util import dumps
 
         try:
-            path, report = report_for_day(args.log_dir or cfg.live.log_dir, args.date)
+            path, report = report_for_day(args.log_dir or cfg.live.log_dir, args.date, cfg.account.network)
         except FileNotFoundError as exc:
             print(f"❌ {exc}", file=sys.stderr)
             return 2
-        print(format_report(report, path.stem.split("_", 1)[-1]))
+        print(format_report(report, path.stem.split("_", 1)[-1], cfg.account.network))
         if args.out:
             Path(args.out).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out).write_text(dumps(report), encoding="utf-8")

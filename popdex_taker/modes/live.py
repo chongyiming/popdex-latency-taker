@@ -11,6 +11,10 @@ Stopping: Ctrl-C, SIGTERM, SIGHUP (unless started with nohup), --duration, or a 
 The program stops opening, cancels all orders and closes all positions of its symbols
 (cancelAllOrders + closeAllPositions), checks with REST that the account is flat, and
 exits. The daily loss limit also writes the HALT file: delete it to start again.
+
+The daily loss is counted in USDT: the account's USDT equity (balance + unrealized PnL) now,
+minus at the first start of the UTC day on this network. Fees and PnL settle in USDT; the
+USD accountEquity also moves with the price of USDT itself, so it is not used.
 """
 
 from __future__ import annotations
@@ -54,6 +58,7 @@ FEED_DOWN_ALERT_S = 10.0
 MIN_RECONCILE_GAP_S = 1.0
 KILL_ROUNDS = 3
 HALT_FILE = "HALT"
+SETTLE_TOKEN = "USDT"  # PopDEX perps are USDT-margined: fees and PnL settle in USDT
 REST_ERRORS = (RestError, RpcError, aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError, TypeError)
 
 
@@ -80,13 +85,25 @@ def write_halt(cfg: Config, reason: str) -> None:
     path.write_text(f"{iso_utc(now_us())} {reason}\n", encoding="utf-8")
 
 
+def usdt_equity(overview: dict | None) -> Decimal | None:
+    """The USDT equity (balance + unrealized PnL) from /overview's balances, or None."""
+    for row in (overview or {}).get("balances") or []:
+        if isinstance(row, dict) and row.get("token") == SETTLE_TOKEN and row.get("equity") is not None:
+            return Decimal(str(row["equity"]))
+    return None
+
+
 def start_equity(cfg: Config, day: str, equity: Decimal) -> Decimal:
-    """The equity at the first start of this UTC day (saved, so a restart does not reset the loss)."""
-    path = Path(cfg.live.state_dir) / f"day_{day}.json"
+    """The USDT equity at the first start of this UTC day on this network (saved, so a restart
+    does not reset the loss). Each network has its own file; the older day_<day>.json files held
+    the USD equity and are not read."""
+    network = cfg.account.network
+    path = Path(cfg.live.state_dir) / f"day_{network}_{day}.json"
     if path.exists():
         return Decimal(json.loads(path.read_text(encoding="utf-8"))["start_equity"])
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"day": day, "start_equity": str(equity), "set_at": iso_utc(now_us())}), encoding="utf-8")
+    path.write_text(json.dumps({"day": day, "network": network, "token": SETTLE_TOKEN, "start_equity": str(equity),
+                                "set_at": iso_utc(now_us())}), encoding="utf-8")
     return equity
 
 
@@ -151,6 +168,9 @@ def preflight(cfg: Config, live_flag: bool, confirm_account: str | None,
     not_trading = [s for s, spec in specs.items() if spec.status.lower() != "trading"]
     if not_trading:
         raise ToolError(f"这些品种现在不能交易：{not_trading}")
+    not_usdt = [s for s in specs if not s.endswith(SETTLE_TOKEN)]
+    if not_usdt:
+        raise ToolError(f"每日盈亏按 {SETTLE_TOKEN} 算，只能交易 {SETTLE_TOKEN} 结算的品种：{not_usdt}")
     r = cfg.risk
     print(f"\n即将在 {cfg.account.network.upper()} 真实下单：")
     print(f"  账户 {account}（代理 {key.address}）")
@@ -158,7 +178,7 @@ def preflight(cfg: Config, live_flag: bool, confirm_account: str | None,
           + (f"（单独设置 {cfg.strategy.threshold_bp_by_symbol}）" if cfg.strategy.threshold_bp_by_symbol else ""))
     print(f"  每笔 {r.order_notional_usd:g} USD；每个品种最多 {r.pos_limit_usd:g}；合计最多 {r.gross_limit_usd:g}；"
           f"杠杆 {r.leverage}")
-    print(f"  每日亏损上限 {r.daily_loss_limit_usd:g} USD；持仓 {cfg.exits.hold_ms} ms；止损 {cfg.exits.stop_bp:g} bp")
+    print(f"  每日亏损上限 {r.daily_loss_limit_usd:g} {SETTLE_TOKEN}；持仓 {cfg.exits.hold_ms} ms；止损 {cfg.exits.stop_bp:g} bp")
     if confirm_account is None:
         if ask is None:
             if not sys.stdin.isatty():
@@ -185,7 +205,7 @@ class LiveRunner:
         self.account = cfg.account.address
         self.specs = specs
         self.ids = {s: spec.symbol_id for s, spec in specs.items()}
-        self.journal = Journal(cfg.live.log_dir)
+        self.journal = Journal(cfg.live.log_dir, tags={"net": cfg.account.network})
         self.engine = Engine(cfg, specs, self, health=self.health)
         self.ws_options = ws_options or {}
         self.out = out or (lambda text: print(text, flush=True))
@@ -364,7 +384,7 @@ class LiveRunner:
             await asyncio.sleep(MIN_RECONCILE_GAP_S)
 
     async def _reconcile_once(self, with_equity: bool = True) -> None:
-        """REST positions (weight 5) and, every reconcile_s, the account equity (weight 5)."""
+        """REST positions (weight 5) and, every reconcile_s, the USDT equity from /overview (weight 5)."""
         await self.http.sleep_until_allowed()  # after a 429: wait it out instead of asking again
         try:
             rows = await self.http.rest(f"/api/v1/account/{self.account}/positions") or []
@@ -392,9 +412,9 @@ class LiveRunner:
                 self._warned_symbols.add(symbol)
                 self.alert("other_symbol", f"账户在 {symbol} 上有仓位 {qty}，不是本程序交易的品种，程序不会管它")
         self._guard(self.engine.on_reconcile, positions)
-        equity = overview.get("accountEquity") if isinstance(overview, dict) else None
+        equity = usdt_equity(overview) if isinstance(overview, dict) else None
         if equity is not None:
-            self._check_day(Decimal(str(equity)))
+            self._check_day(equity)
 
     def _check_day(self, equity: Decimal) -> None:
         day = utc_day(now_us())
@@ -429,7 +449,7 @@ class LiveRunner:
             c = s["counts"]
             ready = ",".join(k for k, v in s["ready"].items() if v) or "无"
             log.info("状态：行情 %s；比例就绪 %s；信号 %d，开仓 %d，成交后平仓 %d，没成交 %d，被拒 %d；仓位 %s；"
-                     "今天盈亏 %s；写入额度 %s；权重 %s%s", self.health() or "正常", ready, c.get("signals", 0),
+                     "今天盈亏 %s USDT；写入额度 %s；权重 %s%s", self.health() or "正常", ready, c.get("signals", 0),
                      c.get("entries", 0), c.get("closed", 0), c.get("missed", 0), c.get("rejects", 0),
                      s["positions"] or "无", s["day_pnl"], s["write_quota"], s["weight_used"],
                      f"；关掉的品种 {s['disabled']}" if s["disabled"] else "")
@@ -591,12 +611,12 @@ class LiveRunner:
                              "先运行 kill 清空（python3 -m popdex_taker kill），再启动 live。")
         await self._settings()
         overview = await self.http.rest(f"/api/v1/account/{self.account}/overview") or {}
-        if overview.get("accountEquity") is None:
-            raise SetupError("读不到账户权益（overview.accountEquity），算不了每日亏损")
-        equity = Decimal(str(overview["accountEquity"]))
+        equity = usdt_equity(overview)
+        if equity is None:
+            raise SetupError(f"读不到账户的 {SETTLE_TOKEN} 权益（overview.balances 里没有 {SETTLE_TOKEN}），算不了每日亏损")
         self._check_day(equity)
-        self.out(f"今天开始时权益 {self.engine.risk.start_equity}，现在 {equity}，"
-                 f"每日亏损上限 {cfg.risk.daily_loss_limit_usd:g} USD")
+        self.out(f"今天开始时 {SETTLE_TOKEN} 权益 {self.engine.risk.start_equity}，现在 {equity}，"
+                 f"每日亏损上限 {cfg.risk.daily_loss_limit_usd:g} {SETTLE_TOKEN}")
         symbols = list(self.specs)
         self.bn = BinanceFeed(cfg, symbols, self._on_quote, self._on_feed_event, **self.ws_options)
         pd_options = {"app_ping_interval_s": 0.5, "max_silence_s": 5.0, **self.ws_options}
@@ -634,7 +654,7 @@ class LiveRunner:
             c = s["counts"]
             self.out(f"已停止（{self.stop_code}）。信号 {c.get('signals', 0)}，开仓 {c.get('entries', 0)}，"
                      f"成交后平仓 {c.get('closed', 0)}，没成交 {c.get('missed', 0)}，被拒 {c.get('rejects', 0)}；"
-                     f"今天盈亏 {s['day_pnl']}。日志：{self.journal.path(utc_day(now_us()))}")
+                     f"今天盈亏 {s['day_pnl']} {SETTLE_TOKEN}。日志：{self.journal.path(utc_day(now_us()))}")
             if self.halted:
                 self.out(f"⛔ 已写入 {halt_path(cfg)}。确认原因后删掉它才能再启动。")
         user_stop = self.stop_code in ("duration",) or str(self.stop_code).startswith("signal_")
