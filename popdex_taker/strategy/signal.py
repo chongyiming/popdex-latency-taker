@@ -7,10 +7,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 from ..chain.encode import BUY, SELL
 from ..feeds.models import BinanceQuote, PopdexBook
 from ..symbols import ceil_to_step, floor_to_step
+
+if TYPE_CHECKING:
+    from .fair import Fair
 
 BP = Decimal("0.0001")
 ONE = Decimal(1)
@@ -105,9 +109,58 @@ def find_signal(side: int, book: Book, e_bid: Decimal, e_ask: Decimal, th: Decim
     return Signal(side, limit, qty, notional, edge)
 
 
+def held_before(side: int, book: Book, prev: Quote | None, fair: Fair, th: Decimal, tick: Decimal) -> bool:
+    """PROMPT 3.4 #2: the signal also held with the previous Binance quote (same ratios),
+    so this update did not create it."""
+    return prev is not None and find_signal(
+        side, book, prev.bid * fair.r_bid, prev.ask * fair.r_ask, th, tick) is not None
+
+
+def market_block(quote: Quote, prev: Quote | None, book: Book, sig: Signal, max_lag_ms: float,
+                 max_gap_ms: float, min_stale: Decimal) -> str | None:
+    """PROMPT 3.4 filters on the market data: Binance lag, gap since the previous Binance
+    quote, crossed PopDEX book, too little size at the stale price. None when all pass."""
+    if quote.lag_ms > max_lag_ms:
+        return "lag"
+    if prev is None or quote.T - prev.T > max_gap_ms:
+        return "gap"
+    if book.crossed:
+        return "crossed"
+    if sig.take_notional < min_stale:
+        return "small"
+    return None
+
+
 def exit_limit(long: bool, book: Book, slip: Decimal, tick: Decimal) -> Decimal | None:
     """Reduce-only exit price (PROMPT 3.7): a long sells at PopDEX bid × (1 − slip) rounded
     down, a short buys at PopDEX ask × (1 + slip) rounded up. None when that side is empty."""
     if long:
         return None if book.best_bid is None else floor_to_step(book.best_bid * (ONE - slip), tick)
     return None if book.best_ask is None else ceil_to_step(book.best_ask * (ONE + slip), tick)
+
+
+def exit_decision(long: bool, book: Book, fair: Fair | None, th: Decimal, tick: Decimal, slip: Decimal,
+                  stop_frac: Decimal, entry_avg: Decimal | None, held_ms: float, hold_ms: float,
+                  hold_max_ms: float) -> tuple[str | None, Decimal | None]:
+    """PROMPT 3.7 in order: reverse signal (at that signal's price), caught up, stop loss,
+    longest hold, normal hold. Returns (reason, limit), or (None, None) to keep holding.
+    Without a fair price only the clock exits work."""
+    if fair is not None:
+        rev = find_signal(SELL if long else BUY, book, fair.e_bid, fair.e_ask, th, tick)
+        if rev is not None:
+            return "reverse", rev.limit
+    limit = exit_limit(long, book, slip, tick)
+    if fair is not None:
+        if long and book.best_bid is not None and book.best_bid >= fair.e_bid:
+            return "caught_up", limit
+        if not long and book.best_ask is not None and book.best_ask <= fair.e_ask:
+            return "caught_up", limit
+        if entry_avg:
+            loss = (entry_avg - fair.e_bid) / entry_avg if long else (fair.e_ask - entry_avg) / entry_avg
+            if loss >= stop_frac:
+                return "stop", limit
+    if held_ms >= hold_max_ms:
+        return "max_hold", limit
+    if held_ms >= hold_ms:
+        return "hold", limit
+    return None, None

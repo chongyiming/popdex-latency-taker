@@ -4,6 +4,7 @@ Read-only (no keys, no transactions):
     python3 -m popdex_taker record   [--duration S] [--data-dir DIR] [--symbols A,B]
     python3 -m popdex_taker probe    [--duration S] [--rpc-hz N] [--symbols A,B] [--no-http]
     python3 -m popdex_taker summary  [--data-dir DIR] [--date YYYY-MM-DD]
+    python3 -m popdex_taker backtest [--data-dir DIR] [--date YYYY-MM-DD] [--blocks 1,2,3] [--thresholds 10,15,20]
     python3 -m popdex_taker symbols  [--all]
 
 On the server, with the agent key (see docs/LIVE.md):
@@ -59,6 +60,19 @@ def _symbols(text: str | None) -> list[str] | None:
     return [s.strip().upper() for s in text.split(",") if s.strip()]
 
 
+def _numbers(kind):
+    """argparse type for a comma-separated list like 1,2,3."""
+    def parse(text: str) -> list:
+        try:
+            values = [kind(x) for x in text.split(",") if x.strip()]
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"expected numbers separated by commas, got {text!r}") from None
+        if not values:
+            raise argparse.ArgumentTypeError("empty list")
+        return values
+    return parse
+
+
 def _setup_logging(verbose: bool) -> None:
     logging.Formatter.converter = time.gmtime
     logging.basicConfig(
@@ -91,6 +105,17 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("summary", help="check recorded data: gaps, outages, rates, lags")
     p.add_argument("--data-dir", help="default: record.data_dir in the config")
     p.add_argument("--date", help="one UTC day, YYYY-MM-DD (default: all)")
+    p.add_argument("--out", help="also save the JSON report here")
+
+    p = sub.add_parser("backtest", help="replay the recorded mainnet data at our real order speed")
+    p.add_argument("--data-dir", help="default: record.data_dir in the config")
+    p.add_argument("--date", help="one UTC day, YYYY-MM-DD (default: all)")
+    p.add_argument("--symbols", help="comma-separated PopDEX symbols (default: strategy.symbols)")
+    p.add_argument("--blocks", type=_numbers(int), default=[1, 2, 3],
+                   help="the order lands this many blocks after the newest one seen (default 1,2,3)")
+    p.add_argument("--thresholds", type=_numbers(float), default=[10.0, 15.0, 20.0],
+                   help="signal thresholds in bp (default 10,15,20)")
+    p.add_argument("--notional", type=float, help="USDT per order (default: risk.order_notional_usd)")
     p.add_argument("--out", help="also save the JSON report here")
 
     p = sub.add_parser("symbols", help="print PopDEX symbol rules (tick size, lot size, minimums)")
@@ -193,6 +218,26 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.out).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out).write_text(dumps(report), encoding="utf-8")
             print(f"\n报告文件：{args.out}")
+        return 0
+
+    if args.command == "backtest":
+        from .modes.backtest import format_backtest, run_backtest
+        from .util import dumps
+
+        started = time.monotonic()
+        try:
+            report = run_backtest(cfg, args.data_dir or cfg.record.data_dir, date=args.date,
+                                  symbols=_symbols(args.symbols), blocks=args.blocks,
+                                  thresholds=args.thresholds, notional=args.notional)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"❌ {exc}", file=sys.stderr)
+            return 2
+        print(format_backtest(report))
+        print(f"\n用时 {time.monotonic() - started:.0f} 秒")
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(dumps(report), encoding="utf-8")
+            print(f"报告文件：{args.out}")
         return 0
 
     if args.command == "symbols":

@@ -27,7 +27,7 @@ from ..util import now_us
 from .fair import Fair, FairPrice
 from .position import (CLOSE_ALL, CLOSED, CLOSING_ALL, ENTERING, ENTRY, EXIT, HOLDING, MISSED, OUTSIDE, RESEND,
                        Order, SymbolState, Trade)
-from .signal import BP, ZERO, Book, Quote, Signal, exit_limit, find_signal
+from .signal import BP, ZERO, Book, Quote, Signal, exit_decision, exit_limit, find_signal, held_before, market_block
 
 TICK_MS = 50
 RESEND_AFTER_MS = 100  # a resend needs a book at least one block newer than our send (3.6)
@@ -180,8 +180,7 @@ class Engine:
             sig = find_signal(side, book, fair.e_bid, fair.e_ask, th, tick)
             if sig is None:
                 continue
-            if self.s.require_new_signal and prev is not None and find_signal(
-                    side, book, prev.bid * fair.r_bid, prev.ask * fair.r_ask, th, tick) is not None:
+            if self.s.require_new_signal and held_before(side, book, prev, fair, th, tick):
                 self.counts["not_new"] += 1  # it held with the previous quote too (3.4 #2)
                 return
             why = self._entry_block(st, book, quote, prev, sig, now)
@@ -199,14 +198,9 @@ class Engine:
         """PROMPT 3.4 filters 3 to 8 (1 and 2 are checked by the caller), plus the risk limits."""
         if self.stopping:
             return "stopping"
-        if quote.lag_ms > self.s.max_feed_lag_ms:
-            return "lag"
-        if prev is None or quote.T - prev.T > self.s.max_bn_gap_ms:
-            return "gap"
-        if book.crossed:
-            return "crossed"
-        if sig.take_notional < self.min_stale:
-            return "small"
+        why = market_block(quote, prev, book, sig, self.s.max_feed_lag_ms, self.s.max_bn_gap_ms, self.min_stale)
+        if why is not None:
+            return why
         if st.disabled:
             return "disabled"
         if st.unclear:
@@ -306,30 +300,10 @@ class Engine:
 
     def _exit_decision(self, st: SymbolState, trade: Trade, book: Book, fair: Fair | None, now: int,
                        long: bool) -> tuple[str | None, Decimal | None]:
-        """PROMPT 3.7 in order: reverse signal (at that signal's price), caught up, stop loss,
-        longest hold, normal hold. Without a fair price only the clock exits work."""
-        tick = st.spec.tick_size
-        if fair is not None:
-            rev = find_signal(SELL if long else BUY, book, fair.e_bid, fair.e_ask, self.th[st.symbol], tick)
-            if rev is not None:
-                return "reverse", rev.limit
-        limit = exit_limit(long, book, self.slip, tick)
-        if fair is not None:
-            if long and book.best_bid is not None and book.best_bid >= fair.e_bid:
-                return "caught_up", limit
-            if not long and book.best_ask is not None and book.best_ask <= fair.e_ask:
-                return "caught_up", limit
-            avg = trade.entry_avg()
-            if avg:
-                loss = (avg - fair.e_bid) / avg if long else (fair.e_ask - avg) / avg
-                if loss >= self.stop_frac:
-                    return "stop", limit
+        """PROMPT 3.7 (signal.exit_decision, shared with the backtest)."""
         held_ms = (now - (trade.first_fill_us or trade.opened_us)) / 1000
-        if held_ms >= self.x.hold_max_ms:
-            return "max_hold", limit
-        if held_ms >= self.x.hold_ms:
-            return "hold", limit
-        return None, None
+        return exit_decision(long, book, fair, self.th[st.symbol], st.spec.tick_size, self.slip, self.stop_frac,
+                             trade.entry_avg(), held_ms, self.x.hold_ms, self.x.hold_max_ms)
 
     def _close_all(self, st: SymbolState, reason: str, now: int) -> None:
         if not self.risk.can_send(now):

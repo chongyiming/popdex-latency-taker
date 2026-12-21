@@ -212,7 +212,26 @@ cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker report
 
 ### 9.2 主网（阶段 A）
 
-测试网结果没问题、你决定上主网以后：
+**先做回测检查。** 用 M1 录下的 24 小时主网数据，按我们真实的下单速度回放策略（同一套信号、过滤、平仓代码）。只读：不用密钥，不发交易，可以和测试网 live 同时跑（`git pull` 不影响正在跑的程序）。要几分钟（9500 万行币安报价），所以放后台：
+
+```bash
+cd ~/popdex-latency-taker && git pull && mkdir -p reports && nohup nice -n 19 .venv/bin/python -m popdex_taker --network mainnet backtest --out reports/backtest.json > reports/backtest.txt 2>&1 &
+```
+
+`--network mainnet` 只是因为录的是主网数据（万一 `data/meta` 里没有品种规则，就从主网读）。每回放完 1 小时的数据写一行进度。看进度和结果：
+
+```bash
+cat ~/popdex-latency-taker/reports/backtest.txt
+```
+
+怎么看：
+
+- **晚 k 个区块**：单子落在发出时看到的最新区块之后第 k 个区块。测试网实测约 2 个，所以主要看「晚 2 个区块」。
+- **乐观**：那个区块开始时旧价格还在就算成交。**保守**：那个区块结束后旧价格还在才算成交（平仓按那个区块前后较差的盘口）。真实结果在两者之间。
+- 主要看「门槛 10 bp、晚 2 个区块、保守」：下单够多、扣费后每笔为正、合计为正，才值得上主网。
+- 没算进去的：markout 保护、每分钟开仓上限、每日亏损上限，以及我们自己下单对别人的影响。
+
+回测没问题、测试网结果没问题、你决定上主网以后：
 
 1. 先按第 8 步换主网（主网代理、授权、`check`）。
 2. 配置里填**你决定的**每日亏损上限和每笔金额（阶段 A 每笔不超过 200 美元）。

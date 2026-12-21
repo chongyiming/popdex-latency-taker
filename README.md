@@ -22,6 +22,7 @@ python -m popdex_taker symbols                 # 列出 PopDEX 品种参数（ti
 python -m popdex_taker probe --duration 600    # 测延迟，报告存到 reports/
 python -m popdex_taker record                  # 一直录数据，Ctrl-C 或 SIGTERM 停止
 python -m popdex_taker summary --date 2026-12-20   # 检查录下的数据：缺口、断线、速率
+python -m popdex_taker backtest                # 用录下的主网数据回测，按真实下单速度（docs/LIVE.md 9.2）
 ```
 
 ## 交易相关命令（步骤见 [docs/LIVE.md](docs/LIVE.md)）
@@ -67,6 +68,7 @@ popdex_taker/
   storage.py           按小时切分的 gzip 文件
   feed_stats.py        延迟、缺口、每区块推送次数等统计（测速和数据检查共用）
   modes/record.py      录数据
+  modes/backtest.py    回测：录下的数据 + 策略本身的代码，单子晚 k 个区块落地
   tools/latency_probe.py   测速
   tools/record_summary.py  检查录下的数据
   tools/netinfo.py     握手、HTTP 往返、时钟、EC2 可用区
