@@ -41,6 +41,7 @@ from ..feeds.binance import BinanceFeed
 from ..feeds.models import BinanceQuote, PopdexBook
 from ..feeds.popdex import PopdexPublicFeed
 from ..journal import Journal, utc_day
+from ..loop_lag import LoopLag
 from ..strategy.engine import TICK_MS, Engine
 from ..strategy.position import Order
 from ..strategy.signal import Book, Quote
@@ -221,6 +222,7 @@ class LiveRunner:
         self.flat_at_end: bool | None = None
         self._tasks: set[asyncio.Task] = set()
         self._warned_symbols: set[str] = set()
+        self.lag = LoopLag()  # our own stalls, written next to the Binance delay
 
     # ---- Actions (called by the engine) ----
 
@@ -241,6 +243,8 @@ class LiveRunner:
         self.request_stop(reason)
 
     def log(self, row: dict) -> None:
+        if row.get("type") == "signal":
+            row["loop_lag_ms"] = self.lag.stall_ms()  # was our program stuck when the quote came?
         self.journal.write(row)
 
     def alert(self, code: str, text: str, **fields: Any) -> None:
@@ -447,13 +451,15 @@ class LiveRunner:
                 pass
             s = self.engine.status()
             c = s["counts"]
+            lag = self.lag.take_period()
             ready = ",".join(k for k, v in s["ready"].items() if v) or "无"
             log.info("状态：行情 %s；比例就绪 %s；信号 %d，开仓 %d，成交后平仓 %d，没成交 %d，被拒 %d；仓位 %s；"
-                     "今天盈亏 %s USDT；写入额度 %s；权重 %s%s", self.health() or "正常", ready, c.get("signals", 0),
+                     "今天盈亏 %s USDT；写入额度 %s；权重 %s；程序卡顿 ≥10 ms %d 次（最长 %s ms）%s",
+                     self.health() or "正常", ready, c.get("signals", 0),
                      c.get("entries", 0), c.get("closed", 0), c.get("missed", 0), c.get("rejects", 0),
                      s["positions"] or "无", s["day_pnl"], s["write_quota"], s["weight_used"],
-                     f"；关掉的品种 {s['disabled']}" if s["disabled"] else "")
-            self.journal.write({"type": "status", **s})
+                     lag["over_10ms"], lag["max_ms"], f"；关掉的品种 {s['disabled']}" if s["disabled"] else "")
+            self.journal.write({"type": "status", **s, "loop_lag": lag})
 
     async def _watch_loop(self) -> None:
         """Alerts (PROMPT 7): a feed silent for more than 10 s; the write quota low."""
@@ -624,7 +630,8 @@ class LiveRunner:
                                    wallet=self.account, account_topics=["order", "position"],
                                    on_account=self._on_account, **pd_options)
         loops = [self.bn.run(self.feeds_stop), self.pd.run(self.feeds_stop), self._tick_loop(),
-                 self._reconcile_loop(), self._gas_loop(), self._status_loop(), self._watch_loop()]
+                 self._reconcile_loop(), self._gas_loop(), self._status_loop(), self._watch_loop(),
+                 self.lag.run(self.feeds_stop)]
         if duration_s:
             loops.append(self._stop_after(duration_s))
         tasks = [asyncio.create_task(c) for c in loops]
@@ -650,7 +657,8 @@ class LiveRunner:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
             s = self.engine.status()
-            self.journal.write({"type": "stop", "code": self.stop_code, "flat": self.flat_at_end, **s})
+            self.journal.write({"type": "stop", "code": self.stop_code, "flat": self.flat_at_end, **s,
+                                "loop_lag": self.lag.take_period()})
             c = s["counts"]
             self.out(f"已停止（{self.stop_code}）。信号 {c.get('signals', 0)}，开仓 {c.get('entries', 0)}，"
                      f"成交后平仓 {c.get('closed', 0)}，没成交 {c.get('missed', 0)}，被拒 {c.get('rejects', 0)}；"

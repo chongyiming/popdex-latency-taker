@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from decimal import Decimal
+from unittest import mock
 from pathlib import Path
 
 from popdex_taker.chain import encode as E
@@ -192,8 +193,10 @@ class LiveTest(unittest.TestCase):
             runner.request_stop("signal_SIGINT")
             return runner, await asyncio.wait_for(task, 20)
 
-        runner, code = asyncio.run(scenario())
+        with mock.patch("popdex_taker.modes.live.STATUS_EVERY_S", 0.5), self.assertLogs("live", "INFO") as logs:
+            runner, code = asyncio.run(scenario())
         self.assertEqual(code, 0, "\n".join(self.lines))
+        self.assertTrue(any("程序卡顿 ≥10 ms" in line for line in logs.output))  # the status line
         self.assertTrue(runner.flat_at_end)
         self.assertEqual(self.pd.position_mode, "OneWay")
         self.assertEqual(self.pd.leverage["BTCUSDT"], self.cfg.risk.leverage)
@@ -223,11 +226,20 @@ class LiveTest(unittest.TestCase):
         self.assertEqual((day["start_equity"], day["equity"]), ("100.00", "100.00"))  # USDT, not the USD 99.94
         self.assertIn("今天开始时 USDT 权益 100.00", "\n".join(self.lines))
 
+        signal = next(r for r in rows if r["type"] == "signal")
+        self.assertIsInstance(signal["loop_lag_ms"], float)  # our own stall when the quote came
+        self.assertTrue(any(r["type"] == "status" and r["loop_lag"]["n"] > 0 for r in rows))
+        self.assertGreater(rows[-1]["loop_lag"]["n"], 0)  # the stop row sums up the rest
+
         report = build_report(rows)
         self.assertEqual((report["entries"], report["filled_trades"], report["fill_rate"]), (1, 1, 1.0))
         self.assertEqual(report["exit_reasons"], {"hold": 1})
-        self.assertIn("开仓 1", format_report(report, "test"))
-        self.assertEqual(json.loads(dumps(report))["blocks_late"], report["blocks_late"])  # the --out file
+        self.assertEqual(report["landing"]["n"], 1)  # the entry's block against the signal's book
+        self.assertIsNotNone(report["loop_lag"])
+        text = format_report(report, "test")
+        self.assertIn("开仓 1", text)
+        self.assertIn("开仓落块", text)
+        self.assertEqual(json.loads(dumps(report))["landing"], report["landing"])  # the --out file
 
     def test_daily_loss_stops_and_writes_halt(self):
         self.cfg.risk.reconcile_s = 0.3

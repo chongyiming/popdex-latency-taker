@@ -87,8 +87,9 @@ popdex_taker/
   strategy/engine.py   策略引擎：过滤、下单、补发、平仓、对账、1/5/30 秒结果（不碰网络，测试用假时钟）
   risk.py              额度、日亏损、被拒次数、写入额度、429 暂停
   journal.py           live 日志（每天一个 JSONL）
+  loop_lag.py          程序卡顿：每 10 毫秒看一次表，记下晚了多久（分清是我们慢还是币安慢）
   modes/live.py        live 命令：启动检查、行情和推送、发单、对账、停止时撤单全平
-  tools/report.py      report 命令（日报）
+  tools/report.py      report 命令（日报：盈亏、币安延迟、程序卡顿、开仓落在第几块和 k）
 config/example.yaml    全部参数（PROMPT.md 第 10 节）
 deploy/                AWS 一键安装（setup_ec2.sh）、启动录制服务（start_recorder.sh）、systemd 服务文件
 docs/                  部署说明、文档核对

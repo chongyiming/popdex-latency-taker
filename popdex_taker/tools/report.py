@@ -2,14 +2,18 @@
 
     python3 -m popdex_taker report [--date YYYY-MM-DD] [--log-dir logs] [--out file.json]
 
-Counts, fill rate, PnL after fees, fees, per symbol, latencies, "blocks late", exit reasons,
-1/5/30 s results, skipped signals by reason (the opportunities we passed on), alerts.
-The JSON (--out) also has one joined row per trade: signal, orders, receipt, exit, PnL and
-markouts together.
+Counts, fill rate, PnL after fees, fees, per symbol, exit reasons, 1/5/30 s results,
+skipped signals by reason (the opportunities we passed on), alerts, and the latencies:
+the Binance delay split into Binance's own part (E − T) and the way to us (receipt − E),
+our own stalls (loop_lag.py), and where each entry landed: the block after the send
+(1 = the first block made after sending) and "blocks late" k as the backtest counts it.
+The JSON (--out) also has one joined row per trade: signal, orders, receipt, landing, exit,
+PnL and markouts together.
 """
 
 from __future__ import annotations
 
+import math
 import statistics
 from collections import Counter, defaultdict
 from decimal import Decimal
@@ -52,6 +56,44 @@ def spread(values: Iterable[Any]) -> dict | None:
             "max": round(xs[-1], 3), "mean": round(statistics.fmean(xs), 3)}
 
 
+def histogram(values: Iterable[int]) -> dict[str, int] | None:
+    """How often each value occurs, in value order (keys as text, so the JSON file works)."""
+    return {str(k): n for k, n in sorted(Counter(values).items())} or None
+
+
+BLOCK_MS_FALLBACK = 108.7  # PopDEX mainnet; used when the log has too few book blocks to measure it
+ROUGH_BLOCKS = 30  # the signal's book was older than this many blocks: the landing estimate is rough
+
+
+def block_interval_ms(signals: list[dict]) -> float | None:
+    """Time per block, from the books in the signal rows (block number and block time): the
+    median over neighbouring pairs, so a pause of the chain does not count."""
+    books = set()
+    for s in signals:
+        pd = s.get("pd") or {}
+        if pd.get("block") and pd.get("ts"):
+            books.add((pd["block"], pd["ts"]))
+    points = sorted(books)
+    steps = [(t2 - t1) / (b2 - b1) for (b1, t1), (b2, t2) in zip(points, points[1:]) if b2 > b1]
+    return round(statistics.median(steps), 1) if steps else None
+
+
+def landing(order: dict, signal: dict | None, receipt: dict | None, block_ms: float) -> dict | None:
+    """Where an entry landed, from the signal's book (its block, block time and when we got it)
+    and the order's block:
+      nth  the block after the send: 1 = the first block made after sending
+      k    blocks after the newest block we had seen when sending (the backtest's k)"""
+    pd = (signal or {}).get("pd") or {}
+    block = (receipt or {}).get("block") or order.get("block")
+    sent_us = order.get("sent_us")
+    if not (block and sent_us and pd.get("block") and pd.get("ts") and pd.get("recv_us")):
+        return None
+    land_ms = pd["ts"] + (block - pd["block"]) * block_ms - sent_us / 1000
+    newest_seen = pd["block"] + int((sent_us - pd["recv_us"]) / 1000 // block_ms)
+    return {"land_ms": round(land_ms, 1), "nth": math.ceil(land_ms / block_ms), "k": block - newest_seen,
+            "rough": block - pd["block"] > ROUGH_BLOCKS}
+
+
 def build_report(rows: list[dict]) -> dict:
     by_type: dict[str, list[dict]] = defaultdict(list)
     for row in rows:
@@ -92,12 +134,21 @@ def build_report(rows: list[dict]) -> dict:
             "markout_5s_bp": spread(markouts[t["trade"]].get("5s") for t in sym_trades),
         }
 
-    blocks_late = []
+    block_ms = block_interval_ms(signals)
+    landings: dict[str, dict] = {}
     for o in entry_orders:
-        sig = signal_by_trade.get(o.get("trade"))
-        rec = receipts.get(o.get("oid"))
-        if sig and rec and rec.get("block") is not None and (sig.get("pd") or {}).get("block") is not None:
-            blocks_late.append(rec["block"] - sig["pd"]["block"])
+        land = landing(o, signal_by_trade.get(o.get("trade")), receipts.get(o.get("oid")),
+                       block_ms or BLOCK_MS_FALLBACK)
+        if land is not None:
+            landings[o.get("oid")] = {**land, "filled": _dec(o.get("filled")) > 0}
+
+    stops = by_type["stop"]
+    lags = [r["loop_lag"] for r in by_type["status"] + stops if isinstance(r.get("loop_lag"), dict)]
+    loop_lag = {"n": sum(x.get("n", 0) for x in lags), "over_10ms": sum(x.get("over_10ms", 0) for x in lags),
+                "over_50ms": sum(x.get("over_50ms", 0) for x in lags),
+                "max_ms": max(x.get("max_ms", 0) for x in lags)} if lags else None
+    bns = [s["bn"] for s in signals
+           if isinstance(s.get("bn"), dict) and s["bn"].get("T") and s["bn"].get("E") and s["bn"].get("recv_us")]
 
     joined = []
     for t in trades:
@@ -108,17 +159,17 @@ def build_report(rows: list[dict]) -> dict:
                                      "exit_avg", "fees", "pnl_usd", "pnl_bp", "exit_reason", "hold_ms", "resends",
                                      "note")},
             "signal": {k: sig.get(k) for k in ("t", "bn", "pd", "r_bid", "r_ask", "e_bid", "e_ask", "limit", "qty",
-                                               "edge_bp", "take_notional", "decide_us")} if sig else None,
+                                               "edge_bp", "take_notional", "decide_us", "loop_lag_ms")} if sig else None,
             "orders": [{k: o.get(k) for k in ("oid", "purpose", "side", "qty", "limit", "status", "filled", "avg",
                                               "fee", "block", "tx", "sent_us", "rpc_ms", "first_push_ms", "final_ms",
                                               "send_after_bn_us", "error")}
                        | ({"receipt_block": receipts[o["oid"]].get("block"),
                            "tx_index": receipts[o["oid"]].get("index")} if o.get("oid") in receipts else {})
+                       | ({"landing": landings[o["oid"]]} if o.get("oid") in landings else {})
                        for o in os_],
             "markout_bp": markouts.get(t.get("trade")) or None,
         })
 
-    stops = by_type["stop"]
     return {
         "signals": len(signals),
         "signal_decisions": counts(s.get("decision") for s in signals),
@@ -133,15 +184,25 @@ def build_report(rows: list[dict]) -> dict:
         "exit_reasons": counts(t.get("exit_reason") for t in filled_trades),
         "markout_bp": {h: spread(markouts[t["trade"]].get(h) for t in filled_trades) for h in ("1s", "5s", "30s")},
         "latency": {
-            "binance_lag_ms": spread(((s.get("bn") or {}).get("recv_us", 0) - (s.get("bn") or {}).get("T", 0) * 1000)
-                                     / 1000 for s in signals if s.get("bn")),
+            "binance_inside_ms": spread(b["E"] - b["T"] for b in bns),
+            "binance_to_us_ms": spread(b["recv_us"] / 1000 - b["E"] for b in bns),
+            "loop_lag_at_signal_ms": spread(s.get("loop_lag_ms") for s in signals),
             "decide_us": spread(s.get("decide_us") for s in signals),
             "send_after_binance_us": spread(o.get("send_after_bn_us") for o in entry_orders),
             "rpc_ms": spread(o.get("rpc_ms") for o in orders),
             "first_push_ms": spread(o.get("first_push_ms") for o in orders),
             "final_push_ms": spread(o.get("final_ms") for o in orders),
         },
-        "blocks_late": {str(k): n for k, n in sorted(Counter(blocks_late).items())} or None,
+        "loop_lag": loop_lag,
+        "landing": {
+            "block_ms": block_ms,  # None: too few book blocks in the log, BLOCK_MS_FALLBACK was used
+            "n": len(landings),
+            "filled_nth": histogram(x["nth"] for x in landings.values() if x["filled"]),
+            "missed_nth": histogram(x["nth"] for x in landings.values() if not x["filled"]),
+            "k": histogram(x["k"] for x in landings.values()),
+            "land_ms": spread(x["land_ms"] for x in landings.values()),
+            "rough": sum(1 for x in landings.values() if x["rough"]),
+        },
         "order_errors": dict(list(counts(o.get("error") for o in orders if o.get("error")).items())[:10]),
         "rejects": len(by_type["reject"]),
         "alerts": counts(a.get("code") for a in by_type["alert"]),
@@ -175,8 +236,13 @@ def format_report(rep: dict, day: str, network: str | None = None) -> str:
         return (f"平均 {d['mean']:g}{unit}，中位 {d['p50']:g}{unit}，p10 {d['p10']:g}{unit}，p90 {d['p90']:g}{unit}，"
                 f"最大 {d['max']:g}{unit}（{d['n']} 个）")
 
-    t = rep["total"]
+    t, lat, land, lag = rep["total"], rep["latency"], rep["landing"], rep["loop_lag"]
     other = "testnet" if network == "mainnet" else "mainnet"
+    lag_text = (f"整段 ≥10 ms {lag['over_10ms']} 次、≥50 ms {lag['over_50ms']} 次，最长 {lag['max_ms']:g} ms"
+                f"（每 10 ms 量一次，共 {lag['n']} 次）") if lag else "整段 —"
+    interval = (f"区块间隔 {land['block_ms']:g} ms" if land["block_ms"]
+                else f"区块间隔从日志估不出，按 {BLOCK_MS_FALLBACK:g} ms 算")
+    rough = f"；其中 {land['rough']} 笔信号时的盘口太旧，估得粗" if land["rough"] else ""
     lines = [
         f"== live 日报 {day}（UTC{'，' + network if network else ''}） ==",
         *([f"（这一天另有 {rep['other_network_rows']} 行是 {other} 的记录；要看的话：python3 -m popdex_taker "
@@ -199,11 +265,15 @@ def format_report(rep: dict, day: str, network: str | None = None) -> str:
         f"30 秒 {sp(rep['markout_bp']['30s'])}",
         "",
         "延迟：",
-        f"  币安推送延迟 {sp(rep['latency']['binance_lag_ms'], ' ms')}",
-        f"  收到币安到发出 {sp(rep['latency']['send_after_binance_us'], ' µs')}",
-        f"  RPC 返回 {sp(rep['latency']['rpc_ms'], ' ms')}；第一个推送 {sp(rep['latency']['first_push_ms'], ' ms')}；"
-        f"最终推送 {sp(rep['latency']['final_push_ms'], ' ms')}",
-        f"  晚几个区块（成交区块 − 信号时的盘口区块）：{rep['blocks_late'] or '—'}",
+        f"  币安内部（E−T）{sp(lat['binance_inside_ms'], ' ms')}",
+        f"  币安到我们（收到−E）{sp(lat['binance_to_us_ms'], ' ms')}",
+        f"  程序卡顿：信号时 {sp(lat['loop_lag_at_signal_ms'], ' ms')}；{lag_text}",
+        f"  收到币安到发出 {sp(lat['send_after_binance_us'], ' µs')}",
+        f"  RPC 返回 {sp(lat['rpc_ms'], ' ms')}；第一个推送 {sp(lat['first_push_ms'], ' ms')}；"
+        f"最终推送 {sp(lat['final_push_ms'], ' ms')}",
+        f"  开仓落块（1 = 发出后的第一个块）：成交的 {land['filled_nth'] or '—'}，没成交的 {land['missed_nth'] or '—'}；"
+        f"发出到落块 {sp(land['land_ms'], ' ms')}",
+        f"  晚几个区块 k（落块 − 发单时见到的最新块，就是回测里的 k）：{land['k'] or '—'}（{interval}{rough}）",
         "",
         f"信号的处理结果（enter = 下单；其他是没下单的原因）：{rep['signal_decisions'] or '—'}",
         f"被拒 {rep['rejects']}；下单错误 {rep['order_errors'] or '—'}",
