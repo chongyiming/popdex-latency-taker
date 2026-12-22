@@ -212,7 +212,7 @@ cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker report
 
 ### 9.2 主网（阶段 A）
 
-**先做回测检查。** 用 M1 录下的 24 小时主网数据，按我们真实的下单速度回放策略（同一套信号、过滤、平仓代码）。只读：不用密钥，不发交易，可以和测试网 live 同时跑（`git pull` 不影响正在跑的程序）。要几分钟（9500 万行币安报价），所以放后台：
+**先做回测检查。** 用 M1 录下的 24 小时主网数据，按我们真实的下单速度回放策略（同一套信号、过滤、平仓代码）。只读：不用密钥，不发交易。不要和 live 同时跑：它很吃 CPU 和内存，会拖慢 live（2026-12-21 测试网 live 时同时跑了回测，币安延迟中位 41 ms；12-22 换 c7i.large、不跑回测，降到 15 ms）。要几分钟（9500 万行币安报价），所以放后台：
 
 ```bash
 cd ~/popdex-latency-taker && git pull && mkdir -p reports && nohup nice -n 19 .venv/bin/python -m popdex_taker --network mainnet backtest --out reports/backtest.json > reports/backtest.txt 2>&1 &
@@ -344,6 +344,119 @@ sudo systemctl disable --now popdex-record
 ```
 
 按小时收费，c7i.large 大约每小时 0.1 美元，不在免费套餐里。不用的时候按同样的步骤改回 `t3.micro`，或者直接停机。
+
+### 落块测试：landing（不下单，主网也能测）
+
+测试网 12-22：开仓单在行情刚动时 RPC 中位 111 ms，k=2 约 60%、k=3 约 30%，按回测大约打平。这个工具在主网上量同样的事，但不下单：每次出信号（和 live 一样的信号和过滤），发一笔空交易（noop：不下单、不动仓位、不收手续费），看它落在第几块。
+
+- 开头先发 1 笔空交易，检查代理和账户（不算进结果）；不通过就停下，不连行情。
+- 每个品种每秒最多 1 笔，每分钟最多 20 笔，一共最多 500 笔（`--max-sends`）。
+- 收到 429 或 403、空交易被拒、IP 权重超过 900，就停下。
+- 每 10 分钟一行状态，停止时打印汇总。日志在 `logs/landing_<网络>_日期.jsonl`。中途看汇总用 `landing --report`：只读日志，不发交易。
+- 空交易是最轻的交易：空交易都要 2–3 个块的话，下单只会更慢。
+
+机器用 c7i.large 或 t3.micro 都行。汇总里有程序卡顿，卡顿多的话结果不准。
+
+#### 1. 测试网对照（不用准备）
+
+测试网的代理已经有了。这一步看空交易在行情刚动时是不是和 12-22 的开仓单一样慢：
+
+```bash
+tmux new -s land-testnet
+```
+
+```bash
+cd ~/popdex-latency-taker && git pull && .venv/bin/python -m popdex_taker --network testnet landing --duration 28800
+```
+
+输入 yes 开始。离开 tmux 但让它继续跑：Ctrl-B，放开，再按 D。
+
+#### 2. 主网准备（只做一次）
+
+1. 浏览器：在 PopDEX 网页给主钱包的账户小额充值。账户要等第一笔入金到账才会建立。
+2. Mac（项目文件夹）：建主网子账户。钱包里签一次名，终端最后会显示子账户地址：
+
+```bash
+.venv/bin/python -m popdex_taker --network mainnet wallet create-subaccount
+```
+
+子账户里先不用放钱，空交易不花钱。如果后面开头检查提示 `account not found`，再转一点进去：
+
+```bash
+.venv/bin/python -m popdex_taker --network mainnet wallet to-subaccount --sub 0x子账户地址 --amount 5
+```
+
+3. AWS：复制一份主网配置（`config/local*.yaml` 不进 git），改成主网，并关掉这份配置里的 live 开关（它只用来测落块）：
+
+```bash
+cd ~/popdex-latency-taker && cp config/local.yaml config/local_mainnet.yaml && sed -i 's/^  network: testnet/  network: mainnet/; s/^  enabled: true/  enabled: false/' config/local_mainnet.yaml && nano config/local_mainnet.yaml
+```
+
+在 nano 里把 `account:` 下面的 `address` 改成主网子账户地址（加引号）；`main_address` 是主钱包地址，和测试网一样。Ctrl-O 回车保存，Ctrl-X 退出。确认一下：
+
+```bash
+grep -n "network:\|enabled:\|address:" ~/popdex-latency-taker/config/local_mainnet.yaml
+```
+
+应该看到 `enabled: false`、`network: mainnet` 和主网子账户地址。
+
+4. AWS：生成主网代理密钥（另一把，`agent_mainnet.key`），记下显示的代理地址：
+
+```bash
+cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker --config config/local_mainnet.yaml agent new
+```
+
+5. Mac：授权这个代理只替主网子账户发交易，7 天后到期。页面操作和第 5 步一样：
+
+```bash
+.venv/bin/python -m popdex_taker --network mainnet wallet approve-agent --agent 0x代理地址 --account 0x子账户地址 --days 7
+```
+
+6. AWS：检查，最后一行应该是「结论：可以交易」：
+
+```bash
+cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker --config config/local_mainnet.yaml agent status
+```
+
+#### 3. 主网跑 8 小时
+
+```bash
+tmux new -s land-mainnet
+```
+
+```bash
+cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker --config config/local_mainnet.yaml landing --symbols BTCUSDT,ETHUSDT,SOLUSDT,XRPUSDT,HYPEUSDT,ZECUSDT --duration 28800
+```
+
+6 个品种就是回测用的那 6 个，信号多、样本多。可以和测试网那个同时跑，各开一个 tmux。
+
+#### 4. 怎么看
+
+主要看汇总里的「发出后第几块」和「k」，拿来和这些比：
+
+| | 发出后第几块 | k |
+|---|---|---|
+| 测试网开仓单（12-22 live） | 第 1 块 5 笔，第 2 块 10 笔，第 3 块 3 笔 | k=2 11 笔，k=3 6 笔，k=4 2 笔 |
+| 测试网空交易，平时（12-22 send-speed） | 22 笔里 15 笔第 1 块 | — |
+
+事先定好的标准：
+
+- **主网空交易 k=1 至少占 1/3，而且 k≥3 不超过 15%：** 主网比测试网快很多。按回测保守估计，一天至少约 +2 USDT（6 个币、每单 200 USDT），值得用最小金额实盘试。下单可能比空交易慢，要实测才知道。
+- **主网空交易也以 k=2–3 为主：** 和测试网一样，停。
+- **测试网空交易明显比 12-22 的开仓单快：** 说明慢的是下单本身，主网空交易的结果要打折看。
+
+「没发的原因」里的代号：
+
+| 代号 | 意思 |
+|---|---|
+| small | 旧报价不到 300 USDT |
+| busy | 这个品种 1 秒内刚发过 |
+| lag / gap | 币安消息太慢 / 间隔太长 |
+| warmup | 刚连上，还在预热 |
+| per_minute / max_sends | 到了每分钟或总数上限 |
+| stopping | 正在停止 |
+
+测完不再用的话：在 Mac 上用 `wallet revoke-agent` 撤销主网代理（见「怀疑代理密钥泄露时怎么撤销」），或者等它 7 天后自己过期。充值的钱可以在 PopDEX 网页提回。
 
 ## 一键平仓：kill
 

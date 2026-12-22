@@ -229,13 +229,16 @@ def report_for_day(log_dir: str | Path, day: str | None = None,
     return path, report
 
 
-def format_report(rep: dict, day: str, network: str | None = None) -> str:
-    def sp(d: dict | None, unit: str = "") -> str:
-        if not d:
-            return "—"
-        return (f"平均 {d['mean']:g}{unit}，中位 {d['p50']:g}{unit}，p10 {d['p10']:g}{unit}，p90 {d['p90']:g}{unit}，"
-                f"最大 {d['max']:g}{unit}（{d['n']} 个）")
+def spread_text(d: dict | None, unit: str = "") -> str:
+    """A spread() as one line of text, or — when there was nothing."""
+    if not d:
+        return "—"
+    return (f"平均 {d['mean']:g}{unit}，中位 {d['p50']:g}{unit}，p10 {d['p10']:g}{unit}，p90 {d['p90']:g}{unit}，"
+            f"最大 {d['max']:g}{unit}（{d['n']} 个）")
 
+
+def format_report(rep: dict, day: str, network: str | None = None) -> str:
+    sp = spread_text
     t, lat, land, lag = rep["total"], rep["latency"], rep["landing"], rep["loop_lag"]
     other = "testnet" if network == "mainnet" else "mainnet"
     lag_text = (f"整段 ≥10 ms {lag['over_10ms']} 次、≥50 ms {lag['over_50ms']} 次，最长 {lag['max_ms']:g} ms"

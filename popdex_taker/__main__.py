@@ -11,6 +11,8 @@ On the server, with the agent key (see docs/LIVE.md):
     python3 -m popdex_taker agent new | show | status | revoke-self
     python3 -m popdex_taker check    [--symbol BTCUSDT] [--yes]     real orders of the smallest size
     python3 -m popdex_taker send-speed [--repeat 3] [--yes]        noops after pauses: is the first send slow?
+    python3 -m popdex_taker landing  [--duration S] [--symbols A,B] [--yes]  a noop at every signal: where it lands
+    python3 -m popdex_taker landing --report [--date YYYY-MM-DD]   the summary of that log (sends nothing)
     python3 -m popdex_taker kill     [--all] [--symbols A,B] [--yes] cancel all orders, close all positions
     python3 -m popdex_taker live --live [--confirm-account 0x…] [--duration S]   real trading (only you start it)
     python3 -m popdex_taker report   [--date YYYY-MM-DD] [--out FILE]  daily report from the live log
@@ -134,6 +136,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--repeat", type=int, default=3, help="rounds of every group (default 3, about 6 minutes)")
     p.add_argument("--yes", action="store_true", help="do not ask before the first noop")
 
+    p = sub.add_parser("landing", help="no trading: a noop at every signal, to see which block it lands in")
+    p.add_argument("--duration", type=float, help="seconds, then stop (default: until Ctrl-C or SIGTERM)")
+    p.add_argument("--symbols", help="comma-separated PopDEX symbols (default: strategy.symbols)")
+    p.add_argument("--max-sends", type=int, default=500, help="stop after this many noops (default 500)")
+    p.add_argument("--yes", action="store_true", help="do not ask before the first noop")
+    p.add_argument("--report", action="store_true", help="only print the summary of the log (sends nothing)")
+    p.add_argument("--date", help="with --report: UTC day YYYY-MM-DD (default: today)")
+
     p = sub.add_parser("kill", help="cancel all orders and close all positions of account.address")
     p.add_argument("--all", action="store_true", help="every symbol (default: strategy.symbols)")
     p.add_argument("--symbols", help="comma-separated PopDEX symbols")
@@ -176,7 +186,18 @@ def main(argv: list[str] | None = None) -> int:
         apply_network(cfg, args.network)
     log.info("config: %s (network %s)", path or "built-in defaults", cfg.account.network)
 
-    if args.command in ("agent", "check", "kill", "live", "send-speed", "wallet"):
+    if args.command == "landing" and args.report:
+        from .tools.landing import format_summary, landing_log, summarize
+
+        try:
+            path, rows = landing_log(cfg.live.log_dir, cfg.account.network, args.date)
+        except FileNotFoundError as exc:
+            print(f"❌ {exc}", file=sys.stderr)
+            return 2
+        print(format_summary(summarize(rows), cfg.account.network, path.stem.rsplit("_", 1)[-1]))
+        return 0
+
+    if args.command in ("agent", "check", "kill", "landing", "live", "send-speed", "wallet"):
         return _trading_command(cfg, args)
 
     if args.command == "report":
@@ -293,6 +314,15 @@ def _trading_command(cfg: Config, args: argparse.Namespace) -> int:
             if args.repeat < 1:
                 raise ToolError("--repeat 至少是 1")
             return run_async(cfg, run_send_speed(cfg, args.yes, args.repeat))
+
+        if args.command == "landing":
+            from .tools.landing import landing_preflight, run_landing
+
+            if args.max_sends < 1:
+                raise ToolError("--max-sends 至少是 1")
+            symbols = _symbols(args.symbols) or cfg.strategy.symbols
+            key, specs = landing_preflight(cfg, symbols, args.yes, args.max_sends)
+            return run_async(cfg, run_landing(cfg, key, specs, args.duration, args.max_sends))
 
         if args.command == "live":
             from .modes.live import preflight, run_live

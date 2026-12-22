@@ -80,6 +80,7 @@ popdex_taker/
   tools/trading.py     agent、kill 命令
   tools/order_check.py check 命令
   tools/send_speed.py  send-speed 命令（闲置后第一笔发送测速）
+  tools/landing.py     landing 命令（不下单：出信号时发空交易，看落在第几块，主网也能测）
   tools/wallet.py      wallet 命令（本机签名页面）
   strategy/signal.py   报价、盘口、入场信号、平仓价
   strategy/fair.py     合理价：120 秒比例中位数（不含最新样本）
