@@ -12,6 +12,7 @@ import itertools
 import json
 import threading
 import time
+from collections import Counter
 from decimal import Decimal
 
 from aiohttp import WSMsgType, web
@@ -93,10 +94,16 @@ class FakePopdex:
         self.agents: dict[str, dict] = {agent.lower(): {"delegator": account, "expiresAt": str(int(time.time() * 1000) + 86_400_000)}}
         self.subaccounts: list[str] = []
         self.calls: list[str] = []  # names of the calls received, in order
+        self.rpc_methods: Counter = Counter()  # JSON-RPC methods received
+        self.rest_paths: Counter = Counter()  # REST paths received (the account ones)
+        self.cold_after_s: float | None = None  # tests: a send after this long without one waits cold_delay_s
+        self.cold_delay_s = 0.0
+        self.last_send = 0.0
         self.placed: list[dict] = []
         self.receipts: dict[str, dict] = {}
         self.main_nonce = 0
         self.block = 1000
+        self.block_ts: dict[int, int] = {}  # block -> time it was made, ms
         self.order_ids = itertools.count(1)
         self.exec_ids = itertools.count(1)
         self.sockets: list[web.WebSocketResponse] = []
@@ -142,6 +149,7 @@ class FakePopdex:
         app.router.add_get("/api/v1/config/symbols", self.h_symbols)
         app.router.add_get("/api/v1/config/tokens", self.h_tokens)
         app.router.add_get("/api/v1/market/tickers", self.h_tickers)
+        app.router.add_get("/api/v1/time", self.h_time)
         app.router.add_get("/api/v1/account/{w}/agents/{a}", self.h_agent)
         app.router.add_get("/api/v1/account/{w}/subaccounts", self.h_subaccounts)
         app.router.add_get("/api/v1/account/{w}/positions", self.h_positions)
@@ -178,6 +186,7 @@ class FakePopdex:
     # ---- REST ----
 
     def _ok(self, request: web.Request, data) -> web.Response:
+        self.rest_paths[request.path] += 1
         for prefix, status in self.status_override.items():
             if request.path.startswith(prefix):
                 return web.json_response({"code": str(status), "msg": "blocked"}, status=status,
@@ -190,6 +199,11 @@ class FakePopdex:
 
     async def h_tokens(self, request):
         return self._ok(request, [{"token": "USDT", "tokenAddress": "0x" + "12" * 20, "qtyDecimals": "6"}])
+
+    async def h_time(self, request):
+        now = int(time.time() * 1000)
+        return self._ok(request, {"blockNumber": self.block, "blockTs": self.block_ts.get(self.block, now),
+                                  "systemTs": now})
 
     async def h_tickers(self, request):
         sym = request.query.get("symbol", "BTCUSDT")
@@ -303,9 +317,12 @@ class FakePopdex:
             return web.Response(status=502, text="<html>bad gateway</html>")
         body = await request.json()
         method, params = body.get("method"), body.get("params") or []
+        self.rpc_methods[method] += 1
         result, error = None, None
         if method == "eth_chainId":
             result = hex(self.chain_id)
+        elif method == "eth_blockNumber":
+            result = hex(self.block)
         elif method == "eth_gasPrice":
             result = "0x0"
         elif method == "eth_estimateGas":
@@ -325,6 +342,10 @@ class FakePopdex:
         elif method == "core_getTransactionFailure":
             result = {"message": "fake failure"}
         elif method == "eth_sendRawTransaction":
+            now = time.monotonic()
+            if self.cold_after_s is not None and now - self.last_send > self.cold_after_s:
+                await asyncio.sleep(self.cold_delay_s)  # a send after a quiet spell is slow
+            self.last_send = time.monotonic()
             try:
                 result = await self.handle_raw(bytes.fromhex(params[0][2:]))
             except (ValueError, AssertionError, IndexError) as exc:
@@ -358,6 +379,7 @@ class FakePopdex:
                 raise ValueError("agent not approved")
         logs = await self.execute("0x" + to.hex(), data)
         self.block += 1
+        self.block_ts[self.block] = int(time.time() * 1000)
         self.receipts[tx_hash] = {"status": "0x1", "blockNumber": hex(self.block), "transactionHash": tx_hash,
                                   "logs": logs}
         return tx_hash

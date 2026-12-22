@@ -31,6 +31,7 @@ python -m popdex_taker backtest                # 用录下的主网数据回测�
 # 在服务器上（用代理密钥）
 python -m popdex_taker agent new | show | status | revoke-self
 python -m popdex_taker check [--symbol BTCUSDT]    # 最小数量真实下单，检查各环节并计时
+python -m popdex_taker send-speed [--repeat 3]     # 发空交易（noop），测闲多久以后第一笔会变慢
 python -m popdex_taker kill [--all]                # 撤掉所有挂单、平掉所有仓位
 python -m popdex_taker live --live [--duration S]  # 实盘（只由你启动；配置里还要 live.enabled: true）
 python -m popdex_taker report [--date YYYY-MM-DD]  # live 日报
@@ -78,6 +79,7 @@ popdex_taker/
   chain/orders.py      下单、撤单、平仓、kill、对账
   tools/trading.py     agent、kill 命令
   tools/order_check.py check 命令
+  tools/send_speed.py  send-speed 命令（闲置后第一笔发送测速）
   tools/wallet.py      wallet 命令（本机签名页面）
   strategy/signal.py   报价、盘口、入场信号、平仓价
   strategy/fair.py     合理价：120 秒比例中位数（不含最新样本）

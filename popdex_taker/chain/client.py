@@ -127,11 +127,14 @@ def _rest_data(payload: Any) -> Any:
 
 
 class PopdexHttp:
-    def __init__(self, rest_url: str, rpc_url: str, *, timeout_s: float = 5.0, use_proxy: bool = False) -> None:
+    def __init__(self, rest_url: str, rpc_url: str, *, timeout_s: float = 5.0, use_proxy: bool = False,
+                 count_connections: bool = False) -> None:
         self.rest_url = rest_url.rstrip("/")
         self.rpc_url = rpc_url
         self.timeout_s = timeout_s
         self.use_proxy = use_proxy
+        self.count_connections = count_connections
+        self.connections_opened = 0  # new connections (not kept-alive ones), when count_connections
         self.limits = Limits()  # the latest headers seen
         self.pause_until = 0.0  # time.monotonic() before which nothing may be sent
         self.blocked = False
@@ -141,14 +144,23 @@ class PopdexHttp:
     async def __aenter__(self) -> PopdexHttp:
         import aiohttp
 
+        traces = []
+        if self.count_connections:
+            trace = aiohttp.TraceConfig()
+            trace.on_connection_create_end.append(self._connection_opened)
+            traces.append(trace)
         connector = aiohttp.TCPConnector(limit=8, ttl_dns_cache=300, keepalive_timeout=60)
         self._session = aiohttp.ClientSession(
             connector=connector,
             timeout=aiohttp.ClientTimeout(total=self.timeout_s),
             headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
             trust_env=self.use_proxy,
+            trace_configs=traces,
         )
         return self
+
+    async def _connection_opened(self, session: Any, context: Any, params: Any) -> None:
+        self.connections_opened += 1
 
     async def __aexit__(self, *exc: Any) -> None:
         if self._session is not None:

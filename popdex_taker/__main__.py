@@ -10,6 +10,7 @@ Read-only (no keys, no transactions):
 On the server, with the agent key (see docs/LIVE.md):
     python3 -m popdex_taker agent new | show | status | revoke-self
     python3 -m popdex_taker check    [--symbol BTCUSDT] [--yes]     real orders of the smallest size
+    python3 -m popdex_taker send-speed [--repeat 3] [--yes]        noops after pauses: is the first send slow?
     python3 -m popdex_taker kill     [--all] [--symbols A,B] [--yes] cancel all orders, close all positions
     python3 -m popdex_taker live --live [--confirm-account 0x…] [--duration S]   real trading (only you start it)
     python3 -m popdex_taker report   [--date YYYY-MM-DD] [--out FILE]  daily report from the live log
@@ -129,6 +130,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--symbol", default="BTCUSDT")
     p.add_argument("--yes", action="store_true", help="do not ask before the first order")
 
+    p = sub.add_parser("send-speed", help="noop transactions after pauses of different lengths, timed")
+    p.add_argument("--repeat", type=int, default=3, help="rounds of every group (default 3, about 6 minutes)")
+    p.add_argument("--yes", action="store_true", help="do not ask before the first noop")
+
     p = sub.add_parser("kill", help="cancel all orders and close all positions of account.address")
     p.add_argument("--all", action="store_true", help="every symbol (default: strategy.symbols)")
     p.add_argument("--symbols", help="comma-separated PopDEX symbols")
@@ -171,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
         apply_network(cfg, args.network)
     log.info("config: %s (network %s)", path or "built-in defaults", cfg.account.network)
 
-    if args.command in ("agent", "check", "kill", "live", "wallet"):
+    if args.command in ("agent", "check", "kill", "live", "send-speed", "wallet"):
         return _trading_command(cfg, args)
 
     if args.command == "report":
@@ -281,6 +286,13 @@ def _trading_command(cfg: Config, args: argparse.Namespace) -> int:
             from .tools.order_check import run_check
 
             return run_async(cfg, run_check(cfg, args.symbol.upper(), args.yes))
+
+        if args.command == "send-speed":
+            from .tools.send_speed import run_send_speed
+
+            if args.repeat < 1:
+                raise ToolError("--repeat 至少是 1")
+            return run_async(cfg, run_send_speed(cfg, args.yes, args.repeat))
 
         if args.command == "live":
             from .modes.live import preflight, run_live
