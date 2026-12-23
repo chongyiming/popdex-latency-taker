@@ -283,7 +283,7 @@ class Engine:
             trade.exit_reason, trade.exit_started_us = reason, now
         else:  # an earlier exit did not close it all
             give_up_us = int(self.x.exit_give_up_s * 1_000_000)
-            small = self._under_minimum(st, book)  # PopDEX may refuse such an order: one try, then closeAll
+            small = self._under_minimum(st, book)  # PopDEX refuses small orders (13005): one try, then closeAll
             tries = 1 if small else self.x.exit_retry_max
             if trade.exit_failures >= tries or now - trade.exit_started_us >= give_up_us:
                 self._close_all(st, "under_minimum" if small else "exit_failed", now)

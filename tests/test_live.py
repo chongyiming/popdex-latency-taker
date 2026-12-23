@@ -241,6 +241,31 @@ class LiveTest(unittest.TestCase):
         self.assertIn("开仓落块", text)
         self.assertEqual(json.loads(dumps(report))["landing"], report["landing"])  # the --out file
 
+    def test_a_fill_too_small_to_sell_is_closed_with_close_all_and_live_goes_on(self):
+        async def scenario():
+            runner = self.runner()
+            task = asyncio.create_task(runner.run(handle_signals=False))
+            await wait_until(lambda: runner.engine.ready("BTCUSDT") and runner.health() is None, 15, "warm-up")
+            # another taker is first: 8.8 USDT of the stale ask is left (we still see 1 BTC)
+            self.pd.books["BTCUSDT"]["asks"] = [[Decimal("88010"), Decimal("0.0001")], [Decimal("88400"), Decimal(1)]]
+            self.bn.set_quote("BTCUSDT", "88300", "88310")
+            await wait_until(lambda: runner.engine.counts["closed"] == 1, 10, "the trade to close")
+            self.assertFalse(task.done())
+            runner.request_stop("signal_SIGINT")
+            return runner, await asyncio.wait_for(task, 20)
+
+        runner, code = asyncio.run(scenario())
+        self.assertEqual(code, 0, "\n".join(self.lines))
+        self.assertTrue(runner.flat_at_end)
+        self.assertEqual([(o["side"], o["qty"], o["reduce_only"]) for o in self.pd.placed],
+                         [("Buy", Decimal("0.0022"), False), ("Sell", Decimal("0.0001"), True)])  # rejected: 13005
+        self.assertEqual(self.pd.positions["BTCUSDT"], 0)
+        rows = self.rows()
+        self.assertEqual([(r["purpose"], r["status"]) for r in rows if r["type"] == "order"],
+                         [("entry", "PartiallyFilledCancelled"), ("exit", "Rejected"), ("close_all", "FullyFilled")])
+        trade = next(r for r in rows if r["type"] == "trade")
+        self.assertEqual((trade["entry_qty"], trade["exit_qty"], trade["close_all_tries"]), ("0.0001", "0.0001", 1))
+
     def test_daily_loss_stops_and_writes_halt(self):
         self.cfg.risk.reconcile_s = 0.3
 

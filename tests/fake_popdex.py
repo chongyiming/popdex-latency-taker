@@ -111,7 +111,8 @@ class FakePopdex:
         self.status_override: dict[str, int] = {}  # path prefix -> HTTP status (429, 403 tests)
         self.rpc_broken = False  # answer RPC calls with a 502 page (a lost answer)
         self.eth_call_broken = False  # eth_call answers with an error
-        self.small_exits = "take"  # reduce-only under 10 USDT: take, reject (on chain), refuse (at the RPC) or miss
+        self.takes_dust_orders = False  # reduce-only orders under 10 USDT: mainnet rejects them on chain (13005)
+        self.closes_dust = True  # does closeAllPositions close a position worth less than 10 USDT?
         self._loop: asyncio.AbstractEventLoop | None = None
         self._runner: web.AppRunner | None = None
         self._thread: threading.Thread | None = None
@@ -381,8 +382,9 @@ class FakePopdex:
         logs = await self.execute("0x" + to.hex(), data)
         self.block += 1
         self.block_ts[self.block] = int(time.time() * 1000)
-        self.receipts[tx_hash] = {"status": "0x1", "blockNumber": hex(self.block), "transactionHash": tx_hash,
-                                  "logs": logs}
+        failed = any(not event.succeeded for event in E.decode_order_events({"logs": logs}))
+        self.receipts[tx_hash] = {"status": "0x0" if failed else "0x1", "blockNumber": hex(self.block),
+                                  "transactionHash": tx_hash, "logs": logs}
         return tx_hash
 
     async def execute(self, to: str, data: bytes) -> list[dict]:
@@ -401,8 +403,8 @@ class FakePopdex:
             ids = []
             for sym in [s for s in list(self.positions) if symbol_id in (0, int(SYMBOLS[s]["symbolId"]))]:
                 qty = self.positions[sym]
-                if qty != 0:
-                    side = "Sell" if qty > 0 else "Buy"
+                side = "Sell" if qty > 0 else "Buy"
+                if qty != 0 and (self.closes_dust or abs(qty) * self.best(sym, side) >= 10):
                     log = await self.fill_order(sym, side, abs(qty), self.best(sym, side), "", True)
                     ids.append(_int(bytes.fromhex(log["data"][2:66])))
             return [self.log(E.CLOSE_ALL_POSITIONS_EVENT,
@@ -438,11 +440,8 @@ class FakePopdex:
         self.placed.append({"side": side, "price": price, "qty": qty, "reduce_only": reduce_only, "clientOid": oid,
                             "tif": params[3], "stp": params[9]})
         held = self.positions.get(sym, Decimal(0))
-        if reduce_only and qty * price < 10 and self.small_exits == "refuse":
-            raise ValueError("Order value below minimum")
-        if reduce_only and qty * price < 10 and self.small_exits in ("reject", "miss"):
-            status = "Rejected" if self.small_exits == "reject" else "Cancelled"  # miss: the price moved away
-            return await self.end_order(sym, side, price, qty, oid, status, reduce_only)
+        if reduce_only and qty * price < 10 and not self.takes_dust_orders:
+            return await self.end_order(sym, side, price, qty, oid, "Rejected", reduce_only, code=13005)
         if reduce_only and (held == 0 or (held > 0) == (side == "Buy")):
             return await self.end_order(sym, side, price, qty, oid, "Rejected", reduce_only)
         if reduce_only:
@@ -473,13 +472,14 @@ class FakePopdex:
         await self.push_book(sym)
         return log
 
-    async def end_order(self, sym, side, price, qty, oid, status, reduce_only) -> dict:
+    async def end_order(self, sym, side, price, qty, oid, status, reduce_only, code=0) -> dict:
         order_id = next(self.order_ids)
         await self.push("order", [{"orderId": str(order_id), "clientOid": oid, "symbol": sym, "side": side,
                                    "status": status, "price": str(price), "qty": str(qty), "filledQty": "0",
                                    "reduceOnly": reduce_only, "timeInForce": "IOC", "feeDetail": [{"fee": None}]}])
         return self.log(E.ORDER_CREATE, [_word(order_id), _oid_word(oid), _word(E.to_fixed18(price)),
-                                         _word(E.to_fixed18(qty)), _word(0), _word(6), _word(1), _word(0)])
+                                         _word(E.to_fixed18(qty)), _word(0), _word(0 if code else 6),
+                                         _word(0 if code else 1), _word(code)])
 
     async def fill_order(self, sym, side, qty, fill_price, oid, reduce_only, status="FullyFilled",
                          order_qty=None) -> dict:

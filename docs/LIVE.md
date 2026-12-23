@@ -122,12 +122,15 @@ cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker check
 | settings | 设单向持仓、杠杆 = `risk.leverage`（默认 3） | 改完再读一次确认 |
 | noop | 发一笔空交易 | 发送用时、上链用时、写入额度有没有减少 |
 | ioc-miss | 低于买一价 2% 的 IOC 买单 | 应该一点不成交、直接结束 |
-| ioc-fill | 高于卖一价 0.2% 的 IOC 买单，最小数量 | 应该成交，有仓位 |
-| small | 只减仓卖出一点点，金额低于最小下单金额（10） | 接受还是被拒。两种都算通过：live 遇到这种小仓位，平一次不成就用 closeAll |
-| close | 只减仓的 IOC 卖单 | 仓位回到 0 |
+| ioc-fill | 高于卖一价 0.2% 的 IOC 买单，最小数量再多一小份 | 应该成交，有仓位 |
+| close | 只减仓的 IOC 卖单 | 只剩那一小份（故意留给下一步） |
+| dust | 平掉剩下的一小份。它不到最小下单金额（10 USDT），和「只成交一小部分」时剩下的仓位一样 | 按 live 的顺序试：先只减仓全部卖出，不行就 closeAll。平掉就通过；都不行就补买到够大再一起卖掉，并算失败 |
 | kill | 再开一次仓，然后撤单 + 平仓 | 多久回到没有仓位 |
 
-每笔都是最小数量（BTC 约 0.0002，约 20 美元）。中途任何一步失败，它会停下；如果当时有仓位，会自动平掉。
+每笔都是最小数量（十几美元）。中途任何一步失败，它会停下；如果当时有仓位，会自动平掉。
+
+`dust` 这一步的由来：2026-12-23 在主网试过，只减仓卖出 4.70 USDT 的 BTC 被拒（13005，低于最小金额）。所以不到 10 USDT 的仓位不能靠普通平仓单，要确认 closeAll 平得掉。
+
 把终端输出整段贴给我。报告文件在 `reports/check_<时间>.json`。
 
 测试网 BTC 盘口如果是空的，会显示"没有买一或卖一价"，换品种：`check --symbol ETHUSDT`。
@@ -146,7 +149,7 @@ cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker check
 
 每次币安报价变化时：用"PopDEX 价格 ÷ 币安价格"过去 120 秒的中位数，算出 PopDEX 现在"应该"在哪里。
 PopDEX 的卖一价比应该的低 10 bp 以上（或买一价高 10 bp 以上），而且第 3.4 节的检查都通过，就发一笔 IOC 限价单吃掉这些旧报价。
-成交后最多拿 2 秒（价格追上、反向信号、止损会更早平），用只减仓的 IOC 平掉；平不掉就重试，5 次或 15 秒还不行就 closeAllPositions。
+成交后最多拿 2 秒（价格追上、反向信号、止损会更早平），用只减仓的 IOC 平掉；平不掉就重试，5 次或 15 秒还不行就 closeAllPositions。剩下的仓位不到 10 USDT 时，PopDEX 会拒绝平仓单，所以只试一次就 closeAllPositions。
 
 启动后先收 30 秒行情算比例，之后才会下单。比例没准备好、行情断了、刚重连、对账不清楚的时候都不开仓。
 
@@ -276,7 +279,7 @@ grep -n "network:\|enabled:\|order_notional_usd:\|daily_loss_limit_usd:\|  symbo
 cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker --config config/local_mainnet.yaml check
 ```
 
-最后要看到「全部通过」。`small` 那行说明低于 10 USDT 的平仓单能不能用（只成交一小部分时会剩下这么小的仓位）：写「接受」就继续；写「被拒」就先停在这里，把输出贴给我；写「没测出来」就再跑一次 check。
+最后要看到「全部通过」，`dust` 那行要写「live 能处理」，才开 live。`dust` 失败就先别开，把输出贴给我：只成交一小部分时，live 会平不掉剩下的仓位，然后自己停掉。
 
 **4. AWS：开 live，24 小时后自己停。**
 

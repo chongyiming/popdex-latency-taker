@@ -69,33 +69,45 @@ class OrderCheckTest(FakeExchangeCase):
         self.assertIn("全部通过", out)
         self.assertEqual(self.fake.position_mode, "OneWay")
         self.assertEqual(self.fake.leverage["BTCUSDT"], self.cfg.risk.leverage)
-        self.assertEqual(self.fake.calls[:8], ["updatePositionMode", "updateLeverage", "noop"] + ["placeOrder"] * 5)
-        self.assertEqual(sorted(self.fake.calls[8:]), ["cancelAllOrders", "closeAllPositions"])
+        kill = ["cancelAllOrders", "closeAllPositions"]
+        self.assertEqual(self.fake.calls[:7], ["updatePositionMode", "updateLeverage", "noop"] + ["placeOrder"] * 4)
+        self.assertEqual(sorted(self.fake.calls[7:9]), kill)  # the dust
+        self.assertEqual(self.fake.calls[9], "placeOrder")
+        self.assertEqual(sorted(self.fake.calls[10:]), kill)
         self.assertEqual(self.fake.positions.get("BTCUSDT", 0), 0)
         self.assertTrue(all(o["tif"] == E.IOC and o["stp"] == E.STP_CANCEL_TAKER for o in self.fake.placed))
         self.assertEqual([o["reduce_only"] for o in self.fake.placed], [False, False, True, True, False])
-        small, close = self.fake.placed[2], self.fake.placed[3]
-        self.assertEqual((small["qty"], close["qty"]), (Decimal("0.0001"), Decimal("0.0001")))  # 0.0002 was bought
-        self.assertIn("低于最小金额 10） → 接受：FullyFilled", out)
+        self.assertEqual([o["qty"] for o in self.fake.placed[1:4]],  # bought, sold, the dust that was left
+                         [Decimal("0.0003"), Decimal("0.0002"), Decimal("0.0001")])
+        dust = next(row for row in out.splitlines() if row.startswith("OK   dust"))
+        self.assertIn("低于最小金额 10）。只减仓卖出全部 → Rejected；回执：OrderCreate(succeeded=False, code=13005", dust)
+        self.assertIn("没平掉。closeAll → 回执：", dust)
+        self.assertIn("已平。live 能处理", dust)
         self.assertEqual(self.fake.subscribed_wallets, {self.account.lower()})
         reports = list(Path(self.tmp.name).glob("check_*.json"))
         self.assertEqual(len(reports), 1)
         report = json.loads(reports[0].read_text())
         self.assertEqual([s["name"] for s in report["steps"]],
                          ["agent", "flat", "prepare", "settings", "settings", "noop", "ioc-miss", "ioc-fill",
-                          "small", "close", "kill"])
+                          "close", "dust", "kill"])
         self.assertIn("final_push", report["steps"][7]["ms"])
 
-    def test_a_refused_small_exit_is_reported_and_the_check_goes_on(self):
-        for how, said in (("refuse", "被拒"), ("reject", "被拒"), ("miss", "没测出来")):
-            self.fake.small_exits = how
-            code, out = quiet(asyncio.run, run_check(self.cfg, "BTCUSDT", yes=True, out_dir=self.tmp.name))
-            self.assertEqual(code, 0, out)
-            line = next(row for row in out.splitlines() if " small " in row)
-            self.assertTrue(line.startswith("OK "), line)
-            self.assertIn(said, line)
-            self.assertEqual("live 会改用 closeAll" in line, said == "被拒")
-            self.assertEqual(self.fake.positions.get("BTCUSDT", 0), 0)
+    def test_dust_closed_by_the_reduce_only_order_needs_no_close_all(self):
+        self.fake.takes_dust_orders = True
+        code, out = quiet(asyncio.run, run_check(self.cfg, "BTCUSDT", yes=True, out_dir=self.tmp.name))
+        self.assertEqual(code, 0, out)
+        self.assertIn("只减仓卖出全部 → FullyFilled", out)
+        self.assertEqual(self.fake.calls.count("closeAllPositions"), 1)  # the kill step
+
+    def test_dust_that_nothing_closes_fails_the_check_and_is_sold_after_a_top_up(self):
+        self.fake.closes_dust = False
+        code, out = quiet(asyncio.run, run_check(self.cfg, "BTCUSDT", yes=True, out_dir=self.tmp.name))
+        self.assertEqual(code, 1, out)
+        dust = next(row for row in out.splitlines() if row.startswith("FAIL dust"))
+        self.assertIn("先别开 live", dust)
+        self.assertEqual([(o["side"], o["qty"], o["reduce_only"]) for o in self.fake.placed[-2:]],
+                         [("Buy", Decimal("0.0002"), False), ("Sell", Decimal("0.0003"), True)])
+        self.assertEqual(self.fake.positions["BTCUSDT"], 0)
 
     def test_stops_before_any_order_when_not_flat(self):
         self.fake.positions["BTCUSDT"] = Decimal("0.01")

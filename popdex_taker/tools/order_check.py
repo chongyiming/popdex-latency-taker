@@ -10,10 +10,12 @@ Steps (it stops at the first failure):
   settings  one-way position mode and risk.leverage on the symbol (changed if needed)
   noop      one Order.noop(): time to send, time to receipt
   ioc-miss  IOC buy 2% under the best bid: accepted, nothing filled, ended
-  ioc-fill  IOC buy at the best ask + 0.2%: the smallest size fills
-  small     IOC sell reduce-only worth less than minNotional: does PopDEX take it? (either way is OK:
-            live tries such an exit once, then uses closeAllPositions)
-  close     IOC sell reduce-only: flat again
+  ioc-fill  IOC buy at the best ask + 0.2%: the smallest size and one lot more fill
+  close     IOC sell reduce-only: all but that one lot
+  dust      close the lot that is left. It is worth less than minNotional, as a small partial fill
+            can be, and PopDEX refuses such orders even when they are reduce-only (13005). Tried as
+            live does it: reduce-only for the whole position, then closeAllPositions. If neither
+            works, a normal buy makes the position big enough to sell, and the check fails
   kill      IOC buy again, then cancelAllOrders + closeAllPositions: time until flat
 Cost on mainnet: two tiny round trips (about $20 each) pay taker fees and the spread, a few cents.
 The report goes to reports/check_<time>.json; the printed summary is what to paste back.
@@ -44,10 +46,6 @@ PUSH_WAIT_S = 8.0
 
 class StepFailed(Exception):
     pass
-
-
-class Refused(StepFailed):
-    """PopDEX refused the order: it is certain that nothing was placed."""
 
 
 @dataclass
@@ -104,6 +102,12 @@ def smallest_qty(spec: SymbolSpec, price: Decimal) -> Decimal:
     """Smallest size that passes minQty and minNotional at this price, with 5% to spare."""
     by_notional = ceil_to_step(spec.min_notional * Decimal("1.05") / price, spec.lot_size)
     return max(spec.min_qty, by_notional)
+
+
+def dust_qty(spec: SymbolSpec, price: Decimal) -> Decimal:
+    """The smallest quantity, if it is worth less than minNotional at this price; else 0."""
+    qty = max(spec.min_qty, spec.lot_size)
+    return qty if qty * price < spec.min_notional else Decimal(0)
 
 
 class OrderCheck:
@@ -185,8 +189,8 @@ class OrderCheck:
         t0 = time.perf_counter_ns()
         result = await self.sender.place(self.spec.symbol_id, oid, side, E.IOC, price, qty, reduce_only=reduce_only)
         if not result.ok:
-            text = f"{result.error_code} {result.error_message}"
-            raise StepFailed(f"发送结果不明：{text}") if result.uncertain else Refused(f"发送被拒：{text}")
+            what = "发送结果不明" if result.uncertain else "发送被拒"
+            raise StepFailed(f"{what}：{result.error_code} {result.error_message}")
         final = await self.watch.wait_final(oid)
         ms = {"send": result.elapsed_us / 1000}
         if result.limits.write_quota is not None:
@@ -223,7 +227,7 @@ class OrderCheck:
                     f"估算 {prep['gas_estimates']} → gasLimit {prep['gas_limit']}")
 
         print(f"\n接下来会在 {cfg.account.network.upper()} 用账户 {self.account} 真实下单：{self.symbol} "
-              f"每笔 {plain(qty)}（约 {plain((qty * ask).quantize(Decimal('0.01')))} USD），开平各两次。", flush=True)
+              f"每笔约 {plain(qty)}（约 {plain((qty * ask).quantize(Decimal('0.01')))} USD），开平各两次。", flush=True)
         if not yes and not confirm("输入 yes 继续："):
             raise StepFailed("用户取消")
 
@@ -251,23 +255,25 @@ class OrderCheck:
 
         bid, ask = await self.prices()
         price = ceil_to_step(ask * Decimal("1.002"), self.spec.tick_size)
-        final, result, ms = await self.order("f", E.BUY, price, qty)
+        dust = dust_qty(self.spec, ask)
+        final, result, ms = await self.order("f", E.BUY, price, qty + dust)
         events = await self.receipt_events(result)
         held = await self.read_until(self.position, lambda q: q > 0)
         ok = final is not None and Decimal(final.filled_qty) > 0 and held > 0
-        self.record("ioc-fill", ok, f"买 {plain(qty)} @ {plain(price)} → {final.status if final else '没有订单推送'} "
+        self.record("ioc-fill", ok, f"买 {plain(qty + dust)} @ {plain(price)} → {final.status if final else '没有订单推送'} "
                     f"成交 {final.filled_qty if final else '?'} 均价 {final.avg_price if final else '?'}，"
                     f"仓位 {plain(held)}；{events}", **ms)
 
-        held = await self.small_exit(held)
-
         bid, ask = await self.prices()
         price = floor_to_step(bid * Decimal("0.998"), self.spec.tick_size)
-        final, result, ms = await self.order("c", E.SELL, price, held, reduce_only=True)
+        final, result, ms = await self.order("c", E.SELL, price, held - dust, reduce_only=True)
         events = await self.receipt_events(result)
-        held = await self.read_until(self.position, lambda q: q == 0)
-        self.record("close", held == 0, f"只减仓卖 @ {plain(price)} → {final.status if final else '没有订单推送'}，"
-                    f"仓位 {plain(held)}；{events}", **ms)
+        held = await self.read_until(self.position, lambda q: q == dust)
+        self.record("close", held == dust, f"只减仓卖 @ {plain(price)} → {final.status if final else '没有订单推送'}，"
+                    f"仓位 {plain(held)}{'（故意留的，下一步平）' if dust else ''}；{events}", **ms)
+
+        if dust:
+            await self.close_dust(dust, qty)
 
         bid, ask = await self.prices()
         price = ceil_to_step(ask * Decimal("1.002"), self.spec.tick_size)
@@ -297,32 +303,43 @@ class OrderCheck:
         print(f"     结束：{'没有仓位和挂单' if flat else '还有仓位或挂单！'}；账户权益 {equity_before} → "
               f"{overview.get('accountEquity')}；推送里的手续费合计 {plain(self.watch.fees())}", flush=True)
 
-    async def small_exit(self, held: Decimal) -> Decimal:
-        """Sell the smallest quantity, reduce-only and worth less than minNotional. The docs do not
-        say whether PopDEX takes it; a small partial fill leaves live with such a position.
-        Returns the position that is left."""
+    async def close_dust(self, dust: Decimal, qty: Decimal) -> None:
+        """Close a long position worth less than minNotional the way live does; qty is a normal size."""
+        def is_flat(position: Decimal) -> bool:
+            return position == 0
+
+        async def sell_all(tag: str, held: Decimal) -> tuple[str, dict]:
+            bid, _ = await self.prices()
+            price = floor_to_step(bid * Decimal("0.998"), self.spec.tick_size)
+            final, result, ms = await self.order(tag, E.SELL, price, held, reduce_only=True)
+            return f"{final.status if final else '没有订单推送'}；{await self.receipt_events(result)}", ms
+
         bid, _ = await self.prices()
-        qty = max(self.spec.min_qty, self.spec.lot_size)
-        if qty >= held or qty * bid >= self.spec.min_notional:
-            return held  # this symbol cannot test it
-        price = floor_to_step(bid * Decimal("0.998"), self.spec.tick_size)
-        what = f"只减仓卖 {plain(qty)}（约 {qty * bid:.2f} USD，低于最小金额 {plain(self.spec.min_notional)}）"
-        try:
-            final, result, ms = await self.order("s", E.SELL, price, qty, reduce_only=True)
-        except Refused as exc:
-            self.record("small", True, f"{what} → 被拒（{exc}）；live 会改用 closeAll")
-            return held
-        events = await self.receipt_events(result)
-        left = await self.read_until(self.position, lambda q: q < held)
-        if left < held:
-            verdict = "接受"
-        elif (final is not None and final.status == "Rejected") or "succeeded=False" in events:
-            verdict = "被拒；live 会改用 closeAll"
+        text, ms = await sell_all("d", dust)
+        story = (f"剩 {plain(dust)}（约 {dust * bid:.2f} USD，低于最小金额 {plain(self.spec.min_notional)}）。"
+                 f"只减仓卖出全部 → {text}")
+        if is_flat(await self.read_until(self.position, is_flat)):
+            self.record("dust", True, f"{story} → 已平。live 能处理", **ms)
+            return
+
+        t0 = time.perf_counter_ns()
+        results = await kill(self.sender, [self.spec.symbol_id])
+        close = next(result for name, _, result in results if name == "closeAllPositions")
+        if isinstance(close, Exception):
+            text = repr(close)
         else:
-            verdict = "没成交，没测出来（再跑一次 check）"
-        self.record("small", True, f"{what} → {verdict}：{final.status if final else '没有订单推送'}"
-                    f"{'，' + final.cancel_reason if final and final.cancel_reason else ''}，仓位 {plain(left)}；{events}", **ms)
-        return left
+            text = await self.receipt_events(close) if close.ok else f"{close.error_code} {close.error_message}"
+        story += f" → 没平掉。closeAll → {text}"
+        if is_flat(await self.read_until(self.position, is_flat, timeout_s=5.0)):
+            self.record("dust", True, f"{story} → 已平。live 能处理", close_all=(time.perf_counter_ns() - t0) / 1e6)
+            return
+
+        _, ask = await self.prices()
+        await self.order("t", E.BUY, ceil_to_step(ask * Decimal("1.002"), self.spec.tick_size), qty)
+        text, _ = await sell_all("u", await self.read_until(self.position, lambda q: q > dust))
+        flat = is_flat(await self.read_until(self.position, is_flat))
+        self.record("dust", False, f"{story} → 也没平掉。补买 {plain(qty)} 再一起卖出 → {text} → "
+                    f"{'已平' if flat else '还有仓位！'}。live 还处理不了这种小仓位：先别开 live，把输出贴给我")
 
     async def settings(self) -> None:
         def one_way(mode: str) -> bool:
