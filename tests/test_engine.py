@@ -279,6 +279,28 @@ class ExitTest(unittest.TestCase):
         self.assertIsNotNone(trade["pnl_usd"])
         self.assertNotIn("outside_order", h.rec.alerts)
 
+    def test_a_rest_under_the_minimum_value_goes_to_close_all_after_one_try(self):
+        for refused in (True, False):
+            h = Harness()
+            h.warm()
+            h.jump()
+            entry = h.rec.placed[-1]
+            h.sent(entry)
+            h.push(entry, "PartiallyFilledCancelled", "0.0001", "88010")  # 8.80 USDT; the minimum is 10
+            h.advance(2100)
+            h.engine.tick()
+            exit_ = h.rec.placed[-1]
+            self.assertEqual((exit_.purpose, exit_.qty, exit_.reduce_only), ("exit", D("0.0001"), True))
+            if refused:
+                h.sent(exit_, error_code=13005)  # "Order value below minimum"
+                self.assertEqual((h.rec.close_alls, len(h.rec.placed)), (["BTCUSDT"], 2))
+                self.assertEqual(h.st.trade.state, CLOSING_ALL)
+                self.assertEqual(h.rec.stops, [])
+            else:
+                h.sent(exit_)
+                h.push(exit_, "FullyFilled", "0.0001", "88000")
+                self.assertEqual((h.st.position, h.rec.close_alls), (0, []))
+
     def test_close_all_that_does_not_flatten_stops_the_program(self):
         h = Harness()
         h.filled_long()

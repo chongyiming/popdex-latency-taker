@@ -11,6 +11,8 @@ Steps (it stops at the first failure):
   noop      one Order.noop(): time to send, time to receipt
   ioc-miss  IOC buy 2% under the best bid: accepted, nothing filled, ended
   ioc-fill  IOC buy at the best ask + 0.2%: the smallest size fills
+  small     IOC sell reduce-only worth less than minNotional: does PopDEX take it? (either way is OK:
+            live tries such an exit once, then uses closeAllPositions)
   close     IOC sell reduce-only: flat again
   kill      IOC buy again, then cancelAllOrders + closeAllPositions: time until flat
 Cost on mainnet: two tiny round trips (about $20 each) pay taker fees and the spread, a few cents.
@@ -42,6 +44,10 @@ PUSH_WAIT_S = 8.0
 
 class StepFailed(Exception):
     pass
+
+
+class Refused(StepFailed):
+    """PopDEX refused the order: it is certain that nothing was placed."""
 
 
 @dataclass
@@ -179,8 +185,8 @@ class OrderCheck:
         t0 = time.perf_counter_ns()
         result = await self.sender.place(self.spec.symbol_id, oid, side, E.IOC, price, qty, reduce_only=reduce_only)
         if not result.ok:
-            what = "发送结果不明" if result.uncertain else "发送被拒"
-            raise StepFailed(f"{what}：{result.error_code} {result.error_message}")
+            text = f"{result.error_code} {result.error_message}"
+            raise StepFailed(f"发送结果不明：{text}") if result.uncertain else Refused(f"发送被拒：{text}")
         final = await self.watch.wait_final(oid)
         ms = {"send": result.elapsed_us / 1000}
         if result.limits.write_quota is not None:
@@ -253,6 +259,8 @@ class OrderCheck:
                     f"成交 {final.filled_qty if final else '?'} 均价 {final.avg_price if final else '?'}，"
                     f"仓位 {plain(held)}；{events}", **ms)
 
+        held = await self.small_exit(held)
+
         bid, ask = await self.prices()
         price = floor_to_step(bid * Decimal("0.998"), self.spec.tick_size)
         final, result, ms = await self.order("c", E.SELL, price, held, reduce_only=True)
@@ -288,6 +296,33 @@ class OrderCheck:
         overview = await self.http.rest(f"/api/v1/account/{self.account}/overview") or {}
         print(f"     结束：{'没有仓位和挂单' if flat else '还有仓位或挂单！'}；账户权益 {equity_before} → "
               f"{overview.get('accountEquity')}；推送里的手续费合计 {plain(self.watch.fees())}", flush=True)
+
+    async def small_exit(self, held: Decimal) -> Decimal:
+        """Sell the smallest quantity, reduce-only and worth less than minNotional. The docs do not
+        say whether PopDEX takes it; a small partial fill leaves live with such a position.
+        Returns the position that is left."""
+        bid, _ = await self.prices()
+        qty = max(self.spec.min_qty, self.spec.lot_size)
+        if qty >= held or qty * bid >= self.spec.min_notional:
+            return held  # this symbol cannot test it
+        price = floor_to_step(bid * Decimal("0.998"), self.spec.tick_size)
+        what = f"只减仓卖 {plain(qty)}（约 {qty * bid:.2f} USD，低于最小金额 {plain(self.spec.min_notional)}）"
+        try:
+            final, result, ms = await self.order("s", E.SELL, price, qty, reduce_only=True)
+        except Refused as exc:
+            self.record("small", True, f"{what} → 被拒（{exc}）；live 会改用 closeAll")
+            return held
+        events = await self.receipt_events(result)
+        left = await self.read_until(self.position, lambda q: q < held)
+        if left < held:
+            verdict = "接受"
+        elif (final is not None and final.status == "Rejected") or "succeeded=False" in events:
+            verdict = "被拒；live 会改用 closeAll"
+        else:
+            verdict = "没成交，没测出来（再跑一次 check）"
+        self.record("small", True, f"{what} → {verdict}：{final.status if final else '没有订单推送'}"
+                    f"{'，' + final.cancel_reason if final and final.cancel_reason else ''}，仓位 {plain(left)}；{events}", **ms)
+        return left
 
     async def settings(self) -> None:
         def one_way(mode: str) -> bool:

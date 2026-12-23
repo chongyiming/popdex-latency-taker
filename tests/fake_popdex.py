@@ -111,6 +111,7 @@ class FakePopdex:
         self.status_override: dict[str, int] = {}  # path prefix -> HTTP status (429, 403 tests)
         self.rpc_broken = False  # answer RPC calls with a 502 page (a lost answer)
         self.eth_call_broken = False  # eth_call answers with an error
+        self.small_exits = "take"  # reduce-only under 10 USDT: take, reject (on chain), refuse (at the RPC) or miss
         self._loop: asyncio.AbstractEventLoop | None = None
         self._runner: web.AppRunner | None = None
         self._thread: threading.Thread | None = None
@@ -437,6 +438,11 @@ class FakePopdex:
         self.placed.append({"side": side, "price": price, "qty": qty, "reduce_only": reduce_only, "clientOid": oid,
                             "tif": params[3], "stp": params[9]})
         held = self.positions.get(sym, Decimal(0))
+        if reduce_only and qty * price < 10 and self.small_exits == "refuse":
+            raise ValueError("Order value below minimum")
+        if reduce_only and qty * price < 10 and self.small_exits in ("reject", "miss"):
+            status = "Rejected" if self.small_exits == "reject" else "Cancelled"  # miss: the price moved away
+            return await self.end_order(sym, side, price, qty, oid, status, reduce_only)
         if reduce_only and (held == 0 or (held > 0) == (side == "Buy")):
             return await self.end_order(sym, side, price, qty, oid, "Rejected", reduce_only)
         if reduce_only:

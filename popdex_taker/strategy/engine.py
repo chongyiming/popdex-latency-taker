@@ -283,8 +283,10 @@ class Engine:
             trade.exit_reason, trade.exit_started_us = reason, now
         else:  # an earlier exit did not close it all
             give_up_us = int(self.x.exit_give_up_s * 1_000_000)
-            if trade.exit_failures >= self.x.exit_retry_max or now - trade.exit_started_us >= give_up_us:
-                self._close_all(st, "exit_failed", now)
+            small = self._under_minimum(st, book)  # PopDEX may refuse such an order: one try, then closeAll
+            tries = 1 if small else self.x.exit_retry_max
+            if trade.exit_failures >= tries or now - trade.exit_started_us >= give_up_us:
+                self._close_all(st, "under_minimum" if small else "exit_failed", now)
                 return
             if now < trade.next_exit_us and not new_book:
                 return
@@ -297,6 +299,13 @@ class Engine:
         if limit is None:
             return
         self._send(st, trade, EXIT, SELL if long else BUY, abs(st.position), limit, True, now)
+
+    @staticmethod
+    def _under_minimum(st: SymbolState, book: Book) -> bool:
+        """The position is smaller than PopDEX's smallest order (what a small partial fill leaves)."""
+        price = book.best_bid if st.position > 0 else book.best_ask
+        qty = abs(st.position)
+        return qty < st.spec.min_qty or (price is not None and qty * price < st.spec.min_notional)
 
     def _exit_decision(self, st: SymbolState, trade: Trade, book: Book, fair: Fair | None, now: int,
                        long: bool) -> tuple[str | None, Decimal | None]:

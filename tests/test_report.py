@@ -1,10 +1,15 @@
 """report: the Binance delay split, our own stalls, and where each entry landed (block after
 the send, and k as the backtest counts it). Blocks are 114 ms apart in these rows."""
 
+import contextlib
+import io
 import json
+import tempfile
 import unittest
+from pathlib import Path
 
-from popdex_taker.tools.report import block_interval_ms, build_report, format_report, landing
+from popdex_taker.__main__ import main
+from popdex_taker.tools.report import block_interval_ms, build_report, format_report, landing, report_for_day
 from popdex_taker.util import dumps
 
 T0 = 1797800000000  # ms
@@ -63,6 +68,7 @@ class LandingTest(unittest.TestCase):
         self.assertEqual(rep["landing"], {
             "block_ms": 114.0, "n": 3,
             "filled_nth": {"2": 1}, "missed_nth": {"1": 2}, "k": {"1": 2, "2": 1},
+            "fills_by_k": {"1": {"sent": 2, "filled": 0}, "2": {"sent": 1, "filled": 1}},
             "land_ms": {"n": 3, "p10": 32.0, "p50": 64.0, "p90": 168.0, "max": 168.0, "mean": 88.0},
             "rough": 1,
         })
@@ -82,6 +88,7 @@ class LandingTest(unittest.TestCase):
         self.assertIn("≥10 ms 3 次、≥50 ms 1 次，最长 61 ms", text)
         self.assertIn("开仓落块（1 = 发出后的第一个块）：成交的 {'2': 1}，没成交的 {'1': 2}", text)
         self.assertIn("{'1': 2, '2': 1}（区块间隔 114 ms；其中 1 笔信号时的盘口太旧，估得粗）", text)
+        self.assertIn("各 k 的成交（成交/下单，含补发）：k=1 0/2，k=2 1/1", text)
 
     def test_too_few_books_and_an_empty_log(self):
         rep = build_report(ROWS[:3])
@@ -91,6 +98,34 @@ class LandingTest(unittest.TestCase):
         empty = format_report(build_report([]), "test")
         self.assertIn("币安到我们（收到−E）—", empty)
         self.assertIn("程序卡顿：信号时 —；整段 —", empty)
+        self.assertIn("各 k 的成交（成交/下单，含补发）：—", empty)
+
+
+class DaysTest(unittest.TestCase):
+    """A run over UTC midnight has two logs; --days 2 puts them together."""
+
+    def test_two_days_in_one_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = [{**r, "net": "mainnet"} for r in ROWS]
+            for day, part in (("2026-12-24", rows[:2]), ("2026-12-25", rows[2:])):  # trade TA spans midnight
+                Path(tmp, f"live_{day}.jsonl").write_text("".join(dumps(r) + "\n" for r in part), encoding="utf-8")
+            path, rep = report_for_day(tmp, "2026-12-25", "mainnet", days=2)
+            self.assertEqual((path.name, rep["days"]), ("live_2026-12-25.jsonl", ["2026-12-24", "2026-12-25"]))
+            self.assertEqual((rep["entries"], rep["filled_trades"]), (3, 1))
+            self.assertEqual(rep["landing"]["fills_by_k"]["2"], {"sent": 1, "filled": 1})
+            self.assertEqual(report_for_day(tmp, "2026-12-25", "mainnet")[1]["entries"], 2)  # one day only
+            self.assertEqual(report_for_day(tmp, "2026-12-26", "mainnet", days=2)[1]["days"], ["2026-12-25"])
+            for day, days in (("2026-12-28", 2), ("12-25", 1)):  # no log; not a date
+                with self.assertRaises(FileNotFoundError):
+                    report_for_day(tmp, day, "mainnet", days=days)
+
+            config = Path(tmp) / "config.yaml"
+            config.write_text(f"live:\n  log_dir: {tmp}\n", encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = main(["--config", str(config), "report", "--date", "2026-12-25", "--days", "2"])
+            self.assertEqual(code, 0)
+            self.assertIn("== live 日报 2026-12-24 到 2026-12-25（UTC，mainnet） ==", out.getvalue())
 
 
 if __name__ == "__main__":

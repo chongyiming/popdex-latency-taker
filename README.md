@@ -34,7 +34,7 @@ python -m popdex_taker check [--symbol BTCUSDT]    # 最小数量真实下单，
 python -m popdex_taker send-speed [--repeat 3]     # 发空交易（noop），测闲多久以后第一笔会变慢
 python -m popdex_taker kill [--all]                # 撤掉所有挂单、平掉所有仓位
 python -m popdex_taker live --live [--duration S]  # 实盘（只由你启动；配置里还要 live.enabled: true）
-python -m popdex_taker report [--date YYYY-MM-DD]  # live 日报
+python -m popdex_taker report [--date YYYY-MM-DD] [--days N]  # live 日报（--days 2：两天合在一起）
 # 在你自己的电脑上（浏览器钱包签名）
 python -m popdex_taker wallet approve-agent | revoke-agent | extend-agent | create-subaccount | to-subaccount | from-subaccount
 ```

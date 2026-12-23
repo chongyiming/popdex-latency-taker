@@ -69,20 +69,33 @@ class OrderCheckTest(FakeExchangeCase):
         self.assertIn("全部通过", out)
         self.assertEqual(self.fake.position_mode, "OneWay")
         self.assertEqual(self.fake.leverage["BTCUSDT"], self.cfg.risk.leverage)
-        self.assertEqual(self.fake.calls[:7], ["updatePositionMode", "updateLeverage", "noop", "placeOrder",
-                                               "placeOrder", "placeOrder", "placeOrder"])
-        self.assertEqual(sorted(self.fake.calls[7:]), ["cancelAllOrders", "closeAllPositions"])
+        self.assertEqual(self.fake.calls[:8], ["updatePositionMode", "updateLeverage", "noop"] + ["placeOrder"] * 5)
+        self.assertEqual(sorted(self.fake.calls[8:]), ["cancelAllOrders", "closeAllPositions"])
         self.assertEqual(self.fake.positions.get("BTCUSDT", 0), 0)
         self.assertTrue(all(o["tif"] == E.IOC and o["stp"] == E.STP_CANCEL_TAKER for o in self.fake.placed))
-        self.assertEqual([o["reduce_only"] for o in self.fake.placed], [False, False, True, False])
+        self.assertEqual([o["reduce_only"] for o in self.fake.placed], [False, False, True, True, False])
+        small, close = self.fake.placed[2], self.fake.placed[3]
+        self.assertEqual((small["qty"], close["qty"]), (Decimal("0.0001"), Decimal("0.0001")))  # 0.0002 was bought
+        self.assertIn("低于最小金额 10） → 接受：FullyFilled", out)
         self.assertEqual(self.fake.subscribed_wallets, {self.account.lower()})
         reports = list(Path(self.tmp.name).glob("check_*.json"))
         self.assertEqual(len(reports), 1)
         report = json.loads(reports[0].read_text())
         self.assertEqual([s["name"] for s in report["steps"]],
                          ["agent", "flat", "prepare", "settings", "settings", "noop", "ioc-miss", "ioc-fill",
-                          "close", "kill"])
+                          "small", "close", "kill"])
         self.assertIn("final_push", report["steps"][7]["ms"])
+
+    def test_a_refused_small_exit_is_reported_and_the_check_goes_on(self):
+        for how, said in (("refuse", "被拒"), ("reject", "被拒"), ("miss", "没测出来")):
+            self.fake.small_exits = how
+            code, out = quiet(asyncio.run, run_check(self.cfg, "BTCUSDT", yes=True, out_dir=self.tmp.name))
+            self.assertEqual(code, 0, out)
+            line = next(row for row in out.splitlines() if " small " in row)
+            self.assertTrue(line.startswith("OK "), line)
+            self.assertIn(said, line)
+            self.assertEqual("live 会改用 closeAll" in line, said == "被拒")
+            self.assertEqual(self.fake.positions.get("BTCUSDT", 0), 0)
 
     def test_stops_before_any_order_when_not_flat(self):
         self.fake.positions["BTCUSDT"] = Decimal("0.01")

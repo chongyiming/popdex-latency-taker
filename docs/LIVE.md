@@ -123,6 +123,7 @@ cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker check
 | noop | 发一笔空交易 | 发送用时、上链用时、写入额度有没有减少 |
 | ioc-miss | 低于买一价 2% 的 IOC 买单 | 应该一点不成交、直接结束 |
 | ioc-fill | 高于卖一价 0.2% 的 IOC 买单，最小数量 | 应该成交，有仓位 |
+| small | 只减仓卖出一点点，金额低于最小下单金额（10） | 接受还是被拒。两种都算通过：live 遇到这种小仓位，平一次不成就用 closeAll |
 | close | 只减仓的 IOC 卖单 | 仓位回到 0 |
 | kill | 再开一次仓，然后撤单 + 平仓 | 多久回到没有仓位 |
 
@@ -243,6 +244,74 @@ cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker live --live
 
 阶段 A 至少要 100 笔开仓，再看成交率、扣费后每笔收益和 5 秒结果。每天跑 `report` 把结果给我。
 
+### 9.3 主网小额试一天
+
+**目的：** 量主网的真实成交率。空交易测落块没过线（2026-12-22：k=1 占 13%，k≥3 占 24%），但回测的「乐观」和「保守」差很多，要真下单才知道更接近哪个。每单这么小，本身赚不了几个钱。
+
+**设置：** 6 个币（和回测一样）；每单 20 USDT（主网最小 10，20 才能保证数量取整后不低于最小值）；合计最多 60 USDT；杠杆 3 倍；每日亏损上限 2 USDT。亏损按 UTC 天算，24 小时会跨两个 UTC 天，所以整段最多亏约 4 USDT。金额和上限由你定，要改就改第 2 步命令里的 20 和 2。
+
+机器用 c7i.large，跑的时候不要同时跑回测、landing 或测试网 live。主网准备（子账户、代理、`config/local_mainnet.yaml`）见「落块测试」一节，做过就不用再做。
+
+**1. Mac：子账户里放约 40 USDT**（保证金最多占 20）。主账户不够就先在 PopDEX 网页充值。跑的时候不要再转进转出，会算错当天盈亏。
+
+```bash
+.venv/bin/python -m popdex_taker --network mainnet wallet to-subaccount --sub 0x子账户地址 --amount 40
+```
+
+**2. AWS：改主网配置。** 这一步会打开实盘开关：
+
+```bash
+cd ~/popdex-latency-taker && git pull && sed -i 's/^  enabled: false/  enabled: true/; s/^  order_notional_usd: *[0-9.]*/  order_notional_usd: 20/; s/^  daily_loss_limit_usd: *[a-z0-9.]*/  daily_loss_limit_usd: 2/; s/^  symbols: \[BTCUSDT, ETHUSDT\]/  symbols: [BTCUSDT, ETHUSDT, SOLUSDT, XRPUSDT, HYPEUSDT, ZECUSDT]/' config/local_mainnet.yaml
+```
+
+```bash
+grep -n "network:\|enabled:\|order_notional_usd:\|daily_loss_limit_usd:\|  symbols:\|leverage:\|  address:" config/local_mainnet.yaml
+```
+
+应该看到 `network: mainnet`、`enabled: true`、`order_notional_usd: 20`、`daily_loss_limit_usd: 2`、`leverage: 3`、两行 6 个币的 `symbols` 和主网子账户地址。
+
+**3. AWS：下单检查。** 几笔最小的真实订单，手续费和价差一共几分钱。看清楚写的是 MAINNET 再输入 yes：
+
+```bash
+cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker --config config/local_mainnet.yaml check
+```
+
+最后要看到「全部通过」。`small` 那行说明低于 10 USDT 的平仓单能不能用（只成交一小部分时会剩下这么小的仓位）：写「接受」就继续；写「被拒」就先停在这里，把输出贴给我；写「没测出来」就再跑一次 check。
+
+**4. AWS：开 live，24 小时后自己停。**
+
+```bash
+tmux new -s live-mainnet
+```
+
+```bash
+cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker --config config/local_mainnet.yaml live --live --duration 86400
+```
+
+核对显示的账户、每笔 20、亏损上限 2，再输入子账户地址确认。离开 tmux：Ctrl-B，放开，再按 D。回来看：`tmux attach -t live-mainnet`。
+
+提前停：在 tmux 里按 Ctrl-C，它会先撤单全平。程序没了但还有仓位的话：
+
+```bash
+cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker --config config/local_mainnet.yaml kill
+```
+
+**5. 跑完看两天合在一起的日报，整段贴给我：**
+
+```bash
+cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker --config config/local_mainnet.yaml report --days 2
+```
+
+**事先定好的标准**
+
+| 一天的结果 | 怎么办 |
+|---|---|
+| 开仓不到 300 笔 | 数据不够，再跑一天 |
+| 成交率 ≥ 15%，而且扣费后赚钱 | 明显好过保守估计，可以谈加大每单 |
+| 成交率 < 15%，或者扣费后亏钱（包括到了亏损上限） | 停 |
+
+参考（回测按主网空交易的 k 分布加权）：成交率乐观约 26%，保守约 7%，15% 在中间。各 k 的成交率（乐观 / 保守）：k=1 80% / 23%，k=2 22% / 6%，k=3 5% / 2%，拿来和日报里「各 k 的成交」比。按 12-22 的下单数（8 小时 272 笔），每单 20 USDT 一天约赚 0.4（保守）到 3（乐观）USDT。金额小，盈亏受运气影响大，所以主要看成交率。
+
 ### 后台运行的另一种方法：nohup
 
 不用 tmux 的话，用 `--confirm-account` 代替手动输入（地址换成你的交易账户）：
@@ -263,7 +332,7 @@ kill -TERM <进程号>
 
 ### 日志和 HALT
 
-- `logs/live_YYYY-MM-DD.jsonl`（UTC 日期，每行的 `net` 标明是 testnet 还是 mainnet；`report` 只看配置里那个网络的）：每个信号、每笔订单、回执、每笔交易（扣费后盈亏、平仓原因）、1/5/30 秒结果、提醒、停止原因。用 `trade` 编号连起来；`report --out 文件.json` 会把每笔交易的这些合成一行。
+- `logs/live_YYYY-MM-DD.jsonl`（UTC 日期，每行的 `net` 标明是 testnet 还是 mainnet；`report` 只看配置里那个网络的）：每个信号、每笔订单、回执、每笔交易（扣费后盈亏、平仓原因）、1/5/30 秒结果、提醒、停止原因。用 `trade` 编号连起来；`report --out 文件.json` 会把每笔交易的这些合成一行。跨 UTC 零点的用 `report --days 2` 把两天合在一起看。
 - 终端每 60 秒一行状态：行情、比例是否就绪、信号和开仓次数、仓位、今天盈亏、写入额度、这 60 秒里程序卡顿 10 毫秒以上的次数和最长一次。⚠️ 开头的是提醒（日亏损、品种被关、行情断线超过 10 秒、对账不一致、额度偏低）。Telegram 提醒还没做。
 - `state/HALT`：每日亏损触发后写入。看完原因、确认没问题后删掉才能再启动：`rm state/HALT`。
 - `state/day_<网络>_YYYY-MM-DD.json`：当天第一次启动时的 USDT 权益，测试网和主网分开存（重启不会把亏损清零）。
@@ -305,6 +374,7 @@ cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker --network testnet 
   RPC 返回 …；第一个推送 …；最终推送 …
   开仓落块（1 = 发出后的第一个块）：成交的 {…}，没成交的 {…}；发出到落块 …
   晚几个区块 k（落块 − 发单时见到的最新块，就是回测里的 k）：{…}（区块间隔 … ms）
+  各 k 的成交（成交/下单，含补发）：k=1 …，k=2 …
 ```
 
 - **币安内部（E−T）**：币安自己从撮合到发出推送用了多久。
@@ -314,6 +384,7 @@ cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker --network testnet 
   - 「币安到我们」大，「程序卡顿」很小：慢在币安或网络，我们改不了。
 - **开仓落块**：开仓单落在发出后第几个块。2026-12-21 测试网：成交的 4 笔里 3 笔落在第 1 块；没成交的 8 笔里 7 笔落在第 2 块或更晚。
 - **k**：和回测的 k 算法一样。回测（6 个币、每单 200 USDT、约一天）：k=2 保守 +0.82 USDT，k=3 保守 −0.47 USDT。
+- **各 k 的成交**：每个 k 发了几笔、成交几笔。和回测同一个 k 的成交率比，就知道现实更接近乐观还是保守（数字见 9.3）。
 - 落块和 k 是用信号那一刻的盘口（区块号、出块时间、收到时间）加上区块间隔推算的。盘口比落块早 30 个块以上就算不准，日报会标出来。
 
 ### 换机器：t3.micro → c7i.large
@@ -444,6 +515,8 @@ cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker --config config/lo
 - **主网空交易 k=1 至少占 1/3，而且 k≥3 不超过 15%：** 主网比测试网快很多。按回测保守估计，一天至少约 +2 USDT（6 个币、每单 200 USDT），值得用最小金额实盘试。下单可能比空交易慢，要实测才知道。
 - **主网空交易也以 k=2–3 为主：** 和测试网一样，停。
 - **测试网空交易明显比 12-22 的开仓单快：** 说明慢的是下单本身，主网空交易的结果要打折看。
+
+**结果（2026-12-22，各 8 小时）：** 没过线。主网 272 笔：k=1 占 13%，k≥3 占 24%。测试网 71 笔：k=1 没有，k≥3 占 56%，不比开仓单（42%）快，所以主网结果不用再打折。上面「一天至少约 +2 USDT」是按周末的下单数算的（回测录的是周六到周日）；周二每小时的下单数约是它的 3 倍，按这次的 k 分布，每单 200 USDT 保守约 +4、乐观约 +30 USDT/天（假设工作日每笔的收益和周末一样，这点没验证过）。你决定用最小金额实盘试一天，见 9.3。
 
 「没发的原因」里的代号：
 

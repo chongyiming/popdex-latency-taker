@@ -1,12 +1,15 @@
 """Daily report from the live log (PROMPT.md section 7):
 
-    python3 -m popdex_taker report [--date YYYY-MM-DD] [--log-dir logs] [--out file.json]
+    python3 -m popdex_taker report [--date YYYY-MM-DD] [--days N] [--log-dir logs] [--out file.json]
+
+--days N puts N UTC days ending with --date in one report (a run over midnight has two logs).
 
 Counts, fill rate, PnL after fees, fees, per symbol, exit reasons, 1/5/30 s results,
 skipped signals by reason (the opportunities we passed on), alerts, and the latencies:
 the Binance delay split into Binance's own part (E − T) and the way to us (receipt − E),
 our own stalls (loop_lag.py), and where each entry landed: the block after the send
-(1 = the first block made after sending) and "blocks late" k as the backtest counts it.
+(1 = the first block made after sending) and "blocks late" k as the backtest counts it,
+with the fill rate at each k, to compare with the backtest's optimistic and conservative ones.
 The JSON (--out) also has one joined row per trade: signal, orders, receipt, landing, exit,
 PnL and markouts together.
 """
@@ -16,6 +19,7 @@ from __future__ import annotations
 import math
 import statistics
 from collections import Counter, defaultdict
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterable
@@ -141,6 +145,11 @@ def build_report(rows: list[dict]) -> dict:
                        block_ms or BLOCK_MS_FALLBACK)
         if land is not None:
             landings[o.get("oid")] = {**land, "filled": _dec(o.get("filled")) > 0}
+    by_k: dict[int, dict[str, int]] = {}
+    for x in landings.values():
+        row = by_k.setdefault(x["k"], {"sent": 0, "filled": 0})
+        row["sent"] += 1
+        row["filled"] += x["filled"]
 
     stops = by_type["stop"]
     lags = [r["loop_lag"] for r in by_type["status"] + stops if isinstance(r.get("loop_lag"), dict)]
@@ -200,6 +209,7 @@ def build_report(rows: list[dict]) -> dict:
             "filled_nth": histogram(x["nth"] for x in landings.values() if x["filled"]),
             "missed_nth": histogram(x["nth"] for x in landings.values() if not x["filled"]),
             "k": histogram(x["k"] for x in landings.values()),
+            "fills_by_k": {str(k): by_k[k] for k in sorted(by_k)} or None,
             "land_ms": spread(x["land_ms"] for x in landings.values()),
             "rough": sum(1 for x in landings.values() if x["rough"]),
         },
@@ -212,20 +222,27 @@ def build_report(rows: list[dict]) -> dict:
     }
 
 
-def report_for_day(log_dir: str | Path, day: str | None = None,
-                   network: str | None = None) -> tuple[Path, dict]:
-    """One UTC day of the live log; with network, only the rows of that network's runs."""
-    day = day or utc_day(now_us())
-    path = Path(log_dir) / f"live_{day}.jsonl"
-    if not path.exists():
-        raise FileNotFoundError(f"没有这一天的日志：{path}")
-    all_rows = list(read_journal(path))
+def report_for_day(log_dir: str | Path, day: str | None = None, network: str | None = None,
+                   days: int = 1) -> tuple[Path, dict]:
+    """The live log of one UTC day, or of `days` days ending with it (days without a log are
+    left out); with network, only the rows of that network's runs. Returns the last file read."""
+    try:
+        last = date.fromisoformat(day or utc_day(now_us()))
+    except ValueError:
+        raise FileNotFoundError(f"日期要写成 YYYY-MM-DD：{day}") from None
+    wanted = [Path(log_dir) / f"live_{last - timedelta(days=i)}.jsonl" for i in reversed(range(max(1, days)))]
+    paths = [p for p in wanted if p.exists()]
+    if not paths:
+        raise FileNotFoundError(f"没有{'这一天' if days <= 1 else '这几天'}的日志：{wanted[-1]}")
+    path = paths[-1]
+    all_rows = [row for p in paths for row in read_journal(p)]
     rows = all_rows
     if network:
         # rows written before the "net" tag existed (up to 2026-12-21) all came from testnet runs
         rows = [r for r in all_rows if r.get("net", "testnet") == network]
     report = build_report(rows)
     report["other_network_rows"] = len(all_rows) - len(rows)
+    report["days"] = [p.stem.split("_", 1)[-1] for p in paths]
     return path, report
 
 
@@ -246,10 +263,14 @@ def format_report(rep: dict, day: str, network: str | None = None) -> str:
     interval = (f"区块间隔 {land['block_ms']:g} ms" if land["block_ms"]
                 else f"区块间隔从日志估不出，按 {BLOCK_MS_FALLBACK:g} ms 算")
     rough = f"；其中 {land['rough']} 笔信号时的盘口太旧，估得粗" if land["rough"] else ""
+    by_k = "，".join(f"k={k} {x['filled']}/{x['sent']}" for k, x in (land["fills_by_k"] or {}).items())
+    days = rep.get("days") or [day]
+    title = day if len(days) == 1 else f"{days[0]} 到 {days[-1]}"
+    again = f"--date {day}" + (f" --days {len(days)}" if len(days) > 1 else "")
     lines = [
-        f"== live 日报 {day}（UTC{'，' + network if network else ''}） ==",
-        *([f"（这一天另有 {rep['other_network_rows']} 行是 {other} 的记录；要看的话：python3 -m popdex_taker "
-           f"--network {other} report --date {day}）"] if rep.get("other_network_rows") else []),
+        f"== live 日报 {title}（UTC{'，' + network if network else ''}） ==",
+        *([f"（另有 {rep['other_network_rows']} 行是 {other} 的记录；要看的话：python3 -m popdex_taker "
+           f"--network {other} report {again}）"] if rep.get("other_network_rows") else []),
         f"信号 {rep['signals']}；开仓 {rep['entries']}（补发 {rep['resends']}）；成交 {rep['filled_trades']}，"
         f"没成交 {rep['missed_trades']}；成交率 {rep['fill_rate'] if rep['fill_rate'] is not None else '—'}",
         f"扣费后盈亏 {t['pnl_usd']:+.4f} USDT（手续费 {t['fees_usd']:.4f}，开仓金额 {t['entry_volume_usd']:.0f}，"
@@ -277,6 +298,7 @@ def format_report(rep: dict, day: str, network: str | None = None) -> str:
         f"  开仓落块（1 = 发出后的第一个块）：成交的 {land['filled_nth'] or '—'}，没成交的 {land['missed_nth'] or '—'}；"
         f"发出到落块 {sp(land['land_ms'], ' ms')}",
         f"  晚几个区块 k（落块 − 发单时见到的最新块，就是回测里的 k）：{land['k'] or '—'}（{interval}{rough}）",
+        f"  各 k 的成交（成交/下单，含补发）：{by_k or '—'}",
         "",
         f"信号的处理结果（enter = 下单；其他是没下单的原因）：{rep['signal_decisions'] or '—'}",
         f"被拒 {rep['rejects']}；下单错误 {rep['order_errors'] or '—'}",

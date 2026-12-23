@@ -15,7 +15,7 @@ On the server, with the agent key (see docs/LIVE.md):
     python3 -m popdex_taker landing --report [--date YYYY-MM-DD]   the summary of that log (sends nothing)
     python3 -m popdex_taker kill     [--all] [--symbols A,B] [--yes] cancel all orders, close all positions
     python3 -m popdex_taker live --live [--confirm-account 0x…] [--duration S]   real trading (only you start it)
-    python3 -m popdex_taker report   [--date YYYY-MM-DD] [--out FILE]  daily report from the live log
+    python3 -m popdex_taker report   [--date YYYY-MM-DD] [--days N] [--out FILE]  report from the live log
 
 On your own computer, signed by your browser wallet:
     python3 -m popdex_taker wallet approve-agent | revoke-agent | extend-agent | create-subaccount
@@ -156,6 +156,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("report", help="daily report from the live log")
     p.add_argument("--date", help="UTC day YYYY-MM-DD (default: today)")
+    p.add_argument("--days", type=int, default=1, help="this many UTC days ending with --date, together (default 1)")
     p.add_argument("--log-dir", help="default: live.log_dir in the config")
     p.add_argument("--out", help="also save the JSON report (with one joined row per trade) here")
 
@@ -205,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
         from .util import dumps
 
         try:
-            path, report = report_for_day(args.log_dir or cfg.live.log_dir, args.date, cfg.account.network)
+            path, report = report_for_day(args.log_dir or cfg.live.log_dir, args.date, cfg.account.network, args.days)
         except FileNotFoundError as exc:
             print(f"❌ {exc}", file=sys.stderr)
             return 2
