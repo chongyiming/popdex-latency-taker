@@ -1,12 +1,10 @@
-"""Fair price from Binance bid and ask (PROMPT.md 3.2).
+"""Where PopDEX's best bid and ask normally are for Binance's price right now (docs/RULES.md):
 
-Every 250 ms, when both quotes are valid, sample q_bid = PopDEX bid ÷ Binance bid and
-q_ask = PopDEX ask ÷ Binance ask. Keep the last 120 s and take the medians, leaving out the
-newest sample (it may already contain the jump we are about to trade):
+    bid = Binance futures mid × median of (PopDEX bid ÷ Binance mid) over the last 60 s
+    ask = Binance futures mid × median of (PopDEX ask ÷ Binance mid) over the last 60 s
 
-    E_bid = Binance bid × r_bid        E_ask = Binance ask × r_ask
-
-Bid ratios only scale bids and ask ratios only asks.
+A sample is taken every 250 ms while both quotes are valid. The newest sample is left out
+(it may already contain the jump we are about to trade).
 """
 
 from __future__ import annotations
@@ -16,8 +14,25 @@ from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal
 
+from ..chain.encode import BUY
 from ..config import StrategyConfig
 from .signal import Book, Quote
+
+
+@dataclass(slots=True)
+class Fair:
+    bid: Decimal
+    ask: Decimal
+
+    @property
+    def mid(self) -> Decimal:
+        """Entries are judged against it."""
+        return (self.bid + self.ask) / 2
+
+    def out(self, side: int) -> Decimal:
+        """Where a position opened on this side can normally be closed: a long at the bid, a
+        short at the ask. Exits are judged against it."""
+        return self.bid if side == BUY else self.ask
 
 
 class RatioWindow:
@@ -57,15 +72,9 @@ class RatioWindow:
         return self._sorted[mid] if n % 2 else (self._sorted[mid - 1] + self._sorted[mid]) / 2
 
 
-@dataclass(slots=True)
-class Fair:
-    r_bid: Decimal
-    r_ask: Decimal
-    e_bid: Decimal  # where the PopDEX bid "should be"
-    e_ask: Decimal  # where the PopDEX ask "should be"
-
-
 class FairPrice:
+    """The two ratios of one symbol."""
+
     def __init__(self, cfg: StrategyConfig) -> None:
         window_us = int(cfg.ratio_window_s * 1_000_000)
         max_samples = max(1, int(cfg.ratio_window_s * 1000 / cfg.ratio_sample_ms))
@@ -83,19 +92,19 @@ class FairPrice:
             return False
         if book.best_bid is None or book.best_ask is None or quote.bid <= 0 or quote.ask <= 0:
             return False
-        self.bid.add(now_us, book.best_bid / quote.bid)
-        self.ask.add(now_us, book.best_ask / quote.ask)
+        mid = quote.mid
+        self.bid.add(now_us, book.best_bid / mid)
+        self.ask.add(now_us, book.best_ask / mid)
         self.last_sample_us = now_us
         return True
 
-    def ratios(self, now_us: int) -> tuple[Decimal, Decimal] | None:
-        """(r_bid, r_ask), or None while there are fewer than ratio_min_samples."""
-        if self.bid.count(now_us) < self.min_samples or self.ask.count(now_us) < self.min_samples:
-            return None
-        return self.bid.median(now_us), self.ask.median(now_us)
+    def ready(self, now_us: int) -> bool:
+        return self.bid.count(now_us) >= self.min_samples
 
     def fair(self, quote: Quote, now_us: int) -> Fair | None:
-        r = self.ratios(now_us)
-        if r is None:
+        """None while there are fewer than ratio_min_samples."""
+        if not self.ready(now_us):
             return None
-        return Fair(r[0], r[1], quote.bid * r[0], quote.ask * r[1])
+        mid = quote.mid
+        # rounded, so that the prices we sampled come back exactly and not a last digit off
+        return Fair(round(mid * self.bid.median(now_us), 12), round(mid * self.ask.median(now_us), 12))

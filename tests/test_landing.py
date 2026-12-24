@@ -79,7 +79,7 @@ class SummaryTest(unittest.TestCase):
 
         text = format_summary(rep, "mainnet", "2026-12-23")
         self.assertIn("== 落块测试 2026-12-23（UTC，mainnet）==", text)
-        self.assertIn("新信号 5：发空交易 3；没发的原因 {'small': 1, 'busy': 1}", text)
+        self.assertIn("信号 5：发空交易 3；没发的原因 {'small': 1, 'busy': 1}", text)
         self.assertIn("空交易：被接受 3，算出落块 2", text)
         self.assertIn("发出后第几块（1 = 发出后的第一个块）：{'1': 1, '2': 1}", text)
         self.assertIn("就是回测里的 k）：{'1': 1, '2': 1}（区块间隔 108 ms）", text)
@@ -89,7 +89,7 @@ class SummaryTest(unittest.TestCase):
 
     def test_empty(self):
         text = format_summary(summarize([]), "testnet", "2026-12-23")
-        self.assertIn("新信号 0：发空交易 0；没发的原因 —", text)
+        self.assertIn("信号 0：发空交易 0；没发的原因 —", text)
         self.assertIn("k（落块 − 发出时见到的最新块，就是回测里的 k）：—（区块间隔估不出，按 108.7 ms 算）", text)
         self.assertIn("程序卡顿：信号时 —；整段 —", text)
 
@@ -227,8 +227,7 @@ class LandingRunTest(unittest.TestCase):
         async def scenario():
             probe = self.probe()
             task = asyncio.create_task(probe.run(handle_signals=False))
-            await wait_until(lambda: probe.fair["BTCUSDT"].ratios(now_us()) is not None and probe.health() is None,
-                             15, "warm-up")
+            await wait_until(lambda: probe.market.ready("BTCUSDT", now_us()) and probe.health() is None, 15, "warm-up")
             self.bn.set_quote("BTCUSDT", "88300", "88310")  # Binance jumps, the PopDEX ask 88010 is stale
             await wait_until(lambda: any(r.get("decision") == "sent" and "block" in r for r in probe.rows), 10,
                              "the noop's receipt")

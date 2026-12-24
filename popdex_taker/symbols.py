@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import urllib.request
 from dataclasses import dataclass
-from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
 from typing import Any
 
 from .util import url_opener
@@ -78,3 +78,8 @@ def floor_to_step(value: Decimal, step: Decimal) -> Decimal:
 def ceil_to_step(value: Decimal, step: Decimal) -> Decimal:
     """Round up to a multiple of step (sell limits)."""
     return (value / step).to_integral_value(rounding=ROUND_CEILING) * step
+
+
+def nearest_step(value: Decimal, step: Decimal) -> Decimal:
+    """Round to the nearest multiple of step."""
+    return (value / step).to_integral_value(rounding=ROUND_HALF_EVEN) * step

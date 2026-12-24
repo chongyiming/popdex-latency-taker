@@ -1,8 +1,10 @@
 # PopDEX 延迟吃单程序
 
 按 [PROMPT.md](PROMPT.md) 开发。已完成：**M1 测速 + 录数据**（只读）、**M3 下单模块和工具**（代理密钥、授权、下单检查、一键平仓；2026-12-20 测试网 `check` 全部通过，结果见 [docs/DOC_CHECK.md](docs/DOC_CHECK.md) 第 5 节）、
-**M4 策略和 live 模式**（代码和测试完成，还没在测试网跑过；步骤见 [docs/LIVE.md](docs/LIVE.md) 第 9 步）。
-按你的决定跳过了 M2（回测和只看信号不下单的 shadow）。
+**M4 策略和 live 模式**（测试网和主网小额都跑过；步骤和结果见 [docs/LIVE.md](docs/LIVE.md) 第 9 步）。
+按你的决定跳过了 M2（只看信号不下单的 shadow）。
+
+**策略在 2026-12-24 换过一次**：现在模仿 PopDEX 账户 0x1986，几秒内进出的延迟套利，规则写在 [docs/RULES.md](docs/RULES.md)。以前复制的配置要先用 `new-config` 换成新格式。新规则还没在交易所跑过。
 
 ## 安装
 
@@ -28,6 +30,8 @@ python -m popdex_taker backtest                # 用录下的主网数据回测�
 ## 交易相关命令（步骤见 [docs/LIVE.md](docs/LIVE.md)）
 
 ```bash
+# 把以前复制的旧配置换成新格式（账户、金额、亏损上限照搬，旧文件另存；不联网）
+python -m popdex_taker --config config/local_mainnet.yaml new-config
 # 在服务器上（用代理密钥）
 python -m popdex_taker agent new | show | status | revoke-self
 python -m popdex_taker check [--symbol BTCUSDT]    # 最小数量真实下单，检查各环节并计时
@@ -82,18 +86,21 @@ popdex_taker/
   tools/send_speed.py  send-speed 命令（闲置后第一笔发送测速）
   tools/landing.py     landing 命令（不下单：出信号时发空交易，看落在第几块，主网也能测）
   tools/wallet.py      wallet 命令（本机签名页面）
-  strategy/signal.py   报价、盘口、入场信号、平仓价
-  strategy/fair.py     合理价：120 秒比例中位数（不含最新样本）
-  strategy/position.py 订单、交易（一轮开平仓）、每个品种的状态
-  strategy/engine.py   策略引擎：过滤、下单、补发、平仓、对账、1/5/30 秒结果（不碰网络，测试用假时钟）
+  tools/new_config.py  new-config 命令（旧配置换成新格式）
+  strategy/signal.py   报价、盘口，什么价开仓、什么价平仓
+  strategy/fair.py     平时的买一价和卖一价：60 秒比例中位数（不含最新样本）
+  strategy/market.py   每个币最新的报价、盘口和平时的价（live、landing、回测共用）
+  strategy/position.py 订单、每一轮开平仓、每个币的状态
+  strategy/engine.py   策略引擎：开仓、补单、平仓、对账、1/5/30 秒结果（不碰网络，测试用假时钟）
+  strategy/names.py    日志里各种原因的中文名
   risk.py              额度、日亏损、被拒次数、写入额度、429 暂停
   journal.py           live 日志（每天一个 JSONL）
   loop_lag.py          程序卡顿：每 10 毫秒看一次表，记下晚了多久（分清是我们慢还是币安慢）
   modes/live.py        live 命令：启动检查、行情和推送、发单、对账、停止时撤单全平
   tools/report.py      report 命令（日报：盈亏、币安延迟、程序卡顿、开仓落在第几块和 k）
-config/example.yaml    全部参数（PROMPT.md 第 10 节）
+config/example.yaml    全部参数
 deploy/                AWS 一键安装（setup_ec2.sh）、启动录制服务（start_recorder.sh）、systemd 服务文件
-docs/                  部署说明、文档核对
+docs/                  策略规则（RULES.md）、实盘步骤（LIVE.md）、部署说明、文档核对
 tests/                 单元测试（包括用本机假服务器跑的端到端测试；tests/fake_popdex.py 和 fake_binance.py 是假的交易所）
 ```
 

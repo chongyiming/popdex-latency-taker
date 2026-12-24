@@ -1,13 +1,23 @@
-"""The trading logic, without any network code (PROMPT.md sections 3 and 4).
+"""The trading logic, without any network code.
 
 The live runner feeds the engine Binance quotes, PopDEX books, account pushes, send results
 and REST checks, and calls tick() every 50 ms. The engine acts only through Actions (place
-an order, close a symbol, ask for a REST check, stop, log). Tests drive it the same way
-with a fake clock.
+an order, close a symbol, ask for a REST check, stop, log). The tests and the backtest drive
+it the same way with a clock of their own.
 
-Entries are judged only when a Binance quote arrives (3.4 #1). Exits are judged on quotes,
-books and ticks. When the state is unclear (a lost push, an order we did not send, a REST
-mismatch) the symbol stops opening, REST decides the position, and the exits take over.
+The rule is modelled on PopDEX account 0x1986 (docs/RULES.md; it replaces PROMPT.md 3.2–3.7):
+
+  entry  PopDEX's ask is entry_margin_bp under the mid price it normally has at Binance's
+         price now (or its bid as far over it): an IOC with exactly that limit. Judged on
+         every quote and every book without waiting for earlier orders, and sent again when a
+         newer block still shows the price or the price has moved on
+  exit   as soon as PopDEX's bid (for a short: ask) is back where it normally is: a
+         reduce-only IOC for everything we hold. At the market after hold_max_ms, or once
+         that normal price is stop_bp against us. One exit order at a time, until nothing
+         is left
+
+When the state is unclear (a lost push, an order we did not send, a REST mismatch) the
+symbol sends nothing until REST has settled its position.
 """
 
 from __future__ import annotations
@@ -24,23 +34,23 @@ from ..feeds.models import AccountOrder, AccountPosition
 from ..risk import Risk
 from ..symbols import SymbolSpec, floor_to_step
 from ..util import now_us
-from .fair import Fair, FairPrice
-from .position import (CLOSE_ALL, CLOSED, CLOSING_ALL, ENTERING, ENTRY, EXIT, HOLDING, MISSED, OUTSIDE, RESEND,
-                       Order, SymbolState, Trade)
-from .signal import BP, ZERO, Book, Quote, Signal, exit_decision, exit_limit, find_signal, held_before, market_block
+from .fair import Fair
+from .market import Market
+from .position import CLOSE_ALL, ENTRY, EXIT, OUTSIDE, Order, Round, SymbolState
+from .signal import BP, ZERO, Book, Quote, Sent, Signal, fair_exit, find_signal, market_block, market_exit, send_again
 
 TICK_MS = 50
-RESEND_AFTER_MS = 100  # a resend needs a book at least one block newer than our send (3.6)
-RESEND_WAIT_MS = 300  # after an entry got nothing, a resend may still come this long
+EXIT_GAP_MS = 200  # between exit orders: about two blocks, so the last one's result is known
 ORDER_TIMEOUT_MS = 3000  # an IOC with no final push by then: ask REST
-EXIT_RETRY_MS = 100  # re-send a failed exit after this, or at once on a new book
 CLOSE_ALL_WAIT_MS = 5000  # closeAllPositions should show flat by then
 CLOSE_ALL_TRIES = 2  # then stop the program (it closes everything)
 MISMATCH_MS = 1000  # position push and our count may differ this long after activity
 REST_LAG_MS = 2000  # REST lags the pushes: no comparing this soon after activity
 UNCLEAR_MAX_MS = 10_000  # REST could not settle it by then: closeAll the symbol
-KEEP_TRADES_S = 60  # forget closed trades after this (their 30 s markout is done)
-SKIP_LOG_US = 1_000_000  # with require_new_signal off: one skipped-signal line per second
+NO_BOOK_MAX_MS = 10_000  # holding a position without PopDEX prices this long: closeAll the symbol
+STUCK_MS = 10_000  # still not out this long after hold_max_ms: closeAll the symbol
+KEEP_ORDERS_S = 60  # forget finished orders after this (their 30 s markout is done)
+SKIP_LOG_US = 1_000_000  # at most one line a second for the same reason not to enter
 
 
 class Actions(Protocol):
@@ -63,28 +73,25 @@ def _side_text(side: int) -> str:
 
 class Engine:
     def __init__(self, cfg: Config, specs: dict[str, SymbolSpec], actions: Actions, *,
-                 clock: Callable[[], int] = now_us, health: Callable[[], str | None] = lambda: None) -> None:
+                 clock: Callable[[], int] = now_us, health: Callable[[], str | None] = lambda: None,
+                 market: Market | None = None) -> None:
+        s = cfg.strategy
         self.cfg = cfg
-        self.s, self.x = cfg.strategy, cfg.exits
         self.actions = actions
         self.clock = clock
-        self.health = health  # why the feeds are not good enough to open (3.4 #5), or None
+        self.health = health  # why the feeds are not good enough to open, or None
+        self.market = market or Market(s, specs)
         self.risk = Risk(cfg)
         guard_n = max(1, cfg.risk.markout_guard_n)
         self.states = {sym: SymbolState(spec, markouts=deque(maxlen=guard_n)) for sym, spec in specs.items()}
-        self.fair = {sym: FairPrice(cfg.strategy) for sym in specs}
-        self.th = {sym: Decimal(str(cfg.strategy.threshold_for(sym))) * BP for sym in specs}
-        self.quotes: dict[str, Quote] = {}
-        self.books: dict[str, Book] = {}
-        self.orders: dict[str, Order] = {}  # every order of the last minute or so, by oid
-        self.trades: dict[str, Trade] = {}  # open trades and recently closed ones
-        self.horizons = sorted({1.0, 5.0, 30.0, float(cfg.risk.markout_horizon_s)})
-        self.markouts_due: list[tuple[int, str, float]] = []  # (due time, trade id, horizon s)
-        self.slip = Decimal(str(cfg.exits.exit_slip_bp)) * BP
-        self.stop_frac = Decimal(str(cfg.exits.stop_bp)) * BP
+        self.entry_margin = {sym: Decimal(str(s.entry_margin_for(sym))) * BP for sym in specs}
+        self.step = Decimal(str(s.resend_step_bp)) * BP
+        self.exit_slip = Decimal(str(cfg.exits.exit_slip_bp)) * BP
+        self.stop_loss = Decimal(str(cfg.exits.stop_bp)) * BP
         self.fee_bp = Decimal(str(cfg.fees.taker_bp))
-        self.min_stale = Decimal(str(cfg.strategy.min_stale_notional_usd))
-        self.max_quote_age_us = int(cfg.strategy.feed_silence_ms * 1000)
+        self.orders: dict[str, Order] = {}  # every order of the last minute or so, by oid
+        self.horizons = sorted({1.0, 5.0, 30.0, float(cfg.risk.markout_horizon_s)})
+        self.markouts_due: list[tuple[int, str, float]] = []  # (due time, order id, horizon s)
         self.stopping = False  # no new entries
         self.frozen = False  # the runner is closing everything itself: do nothing
         self.counts: Counter = Counter()
@@ -92,277 +99,188 @@ class Engine:
         self._skip_logged: dict[tuple, int] = {}
         self._last_prune_us = 0
 
-    # ---- small helpers ----
-
-    def _id(self, tag: str, st: SymbolState, now: int) -> str:
-        """clientOid / trade id: tag + symbolId + ms + sequence, e.g. e20000x1797782400123-7 (≤ 32 chars)."""
-        return f"{tag}{st.spec.symbol_id}x{now // 1000}-{next(self._seq)}"
-
-    def fair_now(self, symbol: str, now: int) -> Fair | None:
-        quote = self.quotes.get(symbol)
-        if quote is None or now - quote.recv_us > self.max_quote_age_us:
-            return None
-        return self.fair[symbol].fair(quote, now)
-
-    def ready(self, symbol: str) -> bool:
-        return self.fair[symbol].ratios(self.clock()) is not None
-
-    def _used(self, st: SymbolState) -> Decimal:
-        """USD used by the position and by open entry orders (counted as fully filled, 3.5)."""
-        quote = self.quotes.get(st.symbol)
-        if quote is not None:
-            price = quote.bid
-        elif st.trade is not None and st.trade.entry_avg() is not None:
-            price = st.trade.entry_avg()
-        else:
-            price = ZERO
-        used = abs(st.position) * price
-        for o in st.open_orders.values():
-            if o.is_entry:
-                used += (o.qty - o.filled) * o.limit
-        return used
-
-    def _entry_qty(self, st: SymbolState, limit: Decimal) -> Decimal | None:
-        total = sum((self._used(x) for x in self.states.values()), ZERO)
-        allowed = self.risk.allowance(self._used(st), total)
-        qty = floor_to_step(allowed / limit, st.spec.lot_size)
-        if qty <= 0 or qty < st.spec.min_qty or qty * limit < st.spec.min_notional:
-            return None
-        return qty
-
     # ---- market data ----
 
     def on_quote(self, symbol: str, quote: Quote) -> None:
-        st = self.states.get(symbol)
-        if st is None or self.frozen:
+        if symbol not in self.states:
             return
-        prev = self.quotes.get(symbol)
-        self.quotes[symbol] = quote
-        book = self.books.get(symbol)
-        if book is None:
-            return
-        now = self.clock()
-        fair = self.fair[symbol].fair(quote, now)
-        if st.busy:
-            self._manage(st, now, fair)
-        elif fair is not None:
-            self._look_for_entry(st, book, quote, prev, fair, now)
+        last = self.market.quotes.get(symbol)
+        self.market.quotes[symbol] = quote
+        if last is None or quote.bid != last.bid or quote.ask != last.ask:  # most updates only change the sizes
+            self.look(symbol)
 
     def on_book(self, symbol: str, book: Book) -> None:
         st = self.states.get(symbol)
-        if st is None:
-            return
-        self.books[symbol] = book
-        if not st.busy or self.frozen:
-            return  # entries are judged on Binance updates only (3.4 #1)
-        now = self.clock()
-        fair = self.fair_now(symbol, now)
-        if st.trade is not None and st.trade.state == ENTERING:
-            self._maybe_resend(st, book, fair, now)
-        else:
-            self._manage(st, now, fair, new_book=True)
+        if st is not None:
+            self.market.books[symbol] = book
+            st.no_book_since_us = 0
+            self.look(symbol)
 
     def on_popdex_down(self) -> None:
-        """The PopDEX feed dropped: its books are stale and account pushes may be lost.
-        Busy symbols are closed by tick() (no book) and settled by REST."""
-        self.books.clear()
+        """The PopDEX feed dropped: its books are stale and account pushes may be lost."""
+        self.market.books.clear()
         now = self.clock()
         for st in self.states.values():
+            st.no_book_since_us = now
             if st.busy:
                 self._set_unclear(st, "popdex_down", now)
 
-    # ---- entries ----
+    def ready(self, symbol: str) -> bool:
+        return self.market.ready(symbol, self.clock())
 
-    def _look_for_entry(self, st: SymbolState, book: Book, quote: Quote, prev: Quote | None, fair: Fair,
-                        now: int) -> None:
-        th, tick = self.th[st.symbol], st.spec.tick_size
-        for side in (SELL, BUY):
-            sig = find_signal(side, book, fair.e_bid, fair.e_ask, th, tick)
-            if sig is None:
-                continue
-            if self.s.require_new_signal and held_before(side, book, prev, fair, th, tick):
-                self.counts["not_new"] += 1  # it held with the previous quote too (3.4 #2)
-                return
-            why = self._entry_block(st, book, quote, prev, sig, now)
-            qty = None
-            if why is None:
-                qty = self._entry_qty(st, sig.limit)
-                if qty is None:
-                    why = "size"
-            trade = self._enter(st, sig, quote, qty, now) if why is None else None
-            self._log_signal(st, sig, fair, quote, book, now, why, qty, trade)
+    # ---- the rule ----
+
+    def look(self, symbol: str) -> None:
+        """Judge the exit and both entry sides on the newest prices."""
+        st = self.states[symbol]
+        book = self.market.books.get(symbol)
+        if book is None or st.unclear or st.closing or self.frozen:
             return
+        now = self.clock()
+        fair = self.market.fair(symbol, now)
+        if st.position:
+            self._exit(st, book, fair, now)
+        if fair is None:
+            return
+        for side in (SELL, BUY):
+            sig = find_signal(side, book, fair.mid, self.entry_margin[symbol], st.spec.tick_size)
+            if sig is not None and send_again(st.last_sent.get(side), sig, book, self.step):
+                self._entry(st, sig, book, fair, now)
 
-    def _entry_block(self, st: SymbolState, book: Book, quote: Quote, prev: Quote | None, sig: Signal,
-                     now: int) -> str | None:
-        """PROMPT 3.4 filters 3 to 8 (1 and 2 are checked by the caller), plus the risk limits."""
+    def _exit(self, st: SymbolState, book: Book, fair: Fair | None, now: int) -> None:
+        if st.exit_open or now - st.last_exit_us < EXIT_GAP_MS * 1000 or not self.risk.can_send(now):
+            return
+        held, side = (BUY, SELL) if st.position > 0 else (SELL, BUY)
+        tick = st.spec.tick_size
+        reason, sig = "fair", None
+        if fair is not None:
+            sig = fair_exit(side, book, fair.out(held), tick)
+        if sig is None:
+            reason = self._must_exit(st, held, book, fair, now)
+            if reason is not None:
+                sig = market_exit(side, book, self.exit_slip, tick)
+        if sig is None:
+            return
+        qty = abs(st.position)
+        if qty < st.spec.min_qty or qty * sig.limit < st.spec.min_notional:
+            if not st.open_orders:  # else an entry on its way may still add to it
+                self._close_all(st, "under_minimum", now)  # PopDEX refuses an order this small (13005)
+            return
+        st.last_exit_us = now
+        if st.round is not None:
+            st.round.exit_orders += 1
+        self._send(st, EXIT, sig, qty, book, fair, now, reason)
+
+    def _must_exit(self, st: SymbolState, held: int, book: Book, fair: Fair | None, now: int) -> str | None:
+        """Why the position has to go at any price: held for hold_max_ms, or down stop_bp. The
+        loss is judged at PopDEX's normal price: while the market makers move their quotes, its
+        best price can be far off for a moment."""
+        rnd = st.round
+        if rnd is None:
+            return "time"
+        if now - rnd.opened_us >= self.cfg.exits.hold_max_ms * 1000:
+            return "time"
+        if fair is not None:
+            price = fair.out(held)
+        else:
+            price = book.best_bid if held == BUY else book.best_ask
+        if price is None or not rnd.price_known or not rnd.in_qty:
+            return None
+        paid = rnd.in_value / rnd.in_qty
+        loss = (paid - price if held == BUY else price - paid) / paid
+        return "stop" if loss >= self.stop_loss else None
+
+    def _entry(self, st: SymbolState, sig: Signal, book: Book, fair: Fair, now: int) -> None:
+        why = self._entry_block(st, sig, book, fair, now)
+        qty = None
+        if why is None:
+            qty = self._entry_qty(st, sig)
+            why = "size" if qty is None else None
+        if why is not None:
+            self._log_skip(st, sig, why, book, fair, now)
+            return
+        self.risk.note_entry(now)
+        st.last_sent[sig.side] = Sent(sig.limit, book.block)
+        self._send(st, ENTRY, sig, qty, book, fair, now)
+
+    def _entry_block(self, st: SymbolState, sig: Signal, book: Book, fair: Fair, now: int) -> str | None:
+        """Why a new entry is not allowed now, or None."""
         if self.stopping:
             return "stopping"
-        why = market_block(quote, prev, book, sig, self.s.max_feed_lag_ms, self.s.max_bn_gap_ms, self.min_stale)
+        why = market_block(self.market.quotes[st.symbol], book, sig, self.cfg.strategy.max_feed_lag_ms,
+                           st.spec.min_notional)
         if why is not None:
             return why
         if st.disabled:
             return "disabled"
-        if st.unclear:
-            return "unclear"
+        if st.held(sig.side) and self._must_exit(st, sig.side, book, fair, now):
+            return "leaving"  # we are closing this very position at the market
         return self.health() or self.risk.entry_block(now)
 
-    def _enter(self, st: SymbolState, sig: Signal, quote: Quote, qty: Decimal, now: int) -> Trade | None:
-        trade = Trade(id=self._id("T", st, now), symbol=st.symbol, side=sig.side, opened_us=now,
-                      signal={"bn_recv_us": quote.recv_us, "bn_T": quote.T, "limit": sig.limit,
-                              "take_notional": sig.take_notional, "edge_bp": sig.edge_bp})
-        st.trade = trade
-        if self._send(st, trade, ENTRY, sig.side, qty, sig.limit, False, now) is None:
-            st.trade = None
+    def _exposure(self, st: SymbolState, side: int) -> Decimal:
+        """USD held on this side if every open entry there fills. A position on the other
+        side does not count: its exit may fill first."""
+        quote = self.market.quotes.get(st.symbol)
+        usd = st.held(side) * (quote.mid if quote is not None else ZERO)
+        for o in st.open_orders.values():
+            if o.is_entry and o.side == side:
+                usd += (o.qty - o.filled) * o.limit
+        return usd
+
+    def _entry_qty(self, st: SymbolState, sig: Signal) -> Decimal | None:
+        """The order size, cut to what the limits per symbol and in total have left."""
+        here = self._exposure(st, sig.side)
+        others = sum((max(self._exposure(x, BUY), self._exposure(x, SELL))
+                      for x in self.states.values() if x is not st), ZERO)
+        qty = floor_to_step(self.risk.allowance(here, here + others) / sig.limit, st.spec.lot_size)
+        if qty <= 0 or qty < st.spec.min_qty or qty * sig.limit < st.spec.min_notional:
             return None
-        self.trades[trade.id] = trade
-        self.risk.note_entry(now)
-        self.counts["entries"] += 1
-        return trade
+        return qty
 
-    def _maybe_resend(self, st: SymbolState, book: Book, fair: Fair | None, now: int) -> None:
-        """PROMPT 3.6: a book at least one block newer than our send still shows the stale
-        level, the signal still holds and nothing has filled: send once more."""
-        trade = st.trade
-        if fair is None or trade.resends >= self.s.max_resends or trade.entry_qty() > 0 or st.unclear:
-            return
-        last = trade.orders[-1]
-        if not last.sent_us or book.engine_ts is None or book.engine_ts * 1000 < last.sent_us + RESEND_AFTER_MS * 1000:
-            return
-        sig = find_signal(trade.side, book, fair.e_bid, fair.e_ask, self.th[st.symbol], st.spec.tick_size)
-        if sig is None or sig.take_notional < self.min_stale:
-            return
-        if self.stopping or st.disabled or self.health() or self.risk.entry_block(now) not in (None, "entry_rate"):
-            return
-        qty = self._entry_qty(st, sig.limit)  # the open entry still counts as filled
-        if qty is None:
-            return
-        if self._send(st, trade, RESEND, trade.side, qty, sig.limit, False, now) is not None:
-            trade.resends += 1
-            self.counts["resends"] += 1
+    def _id(self, tag: str, st: SymbolState, now: int) -> str:
+        """clientOid / round id: tag + symbolId + ms + sequence, e.g. e20000x1797782400123-7 (≤ 32 chars)."""
+        return f"{tag}{st.spec.symbol_id}x{now // 1000}-{next(self._seq)}"
 
-    def _send(self, st: SymbolState, trade: Trade, purpose: str, side: int, qty: Decimal, limit: Decimal,
-              reduce_only: bool, now: int) -> Order | None:
-        if not self.risk.can_send(now):
-            return None  # HTTP 429 or quota used up: tick() tries again later
-        tag = {ENTRY: "e", RESEND: "r", EXIT: "x"}[purpose]
-        order = Order(oid=self._id(tag, st, now), symbol=st.symbol, side=side, qty=qty, limit=limit,
-                      reduce_only=reduce_only, purpose=purpose, trade_id=trade.id, created_us=now)
+    def _send(self, st: SymbolState, purpose: str, sig: Signal, qty: Decimal, book: Book, fair: Fair | None,
+              now: int, reason: str | None = None) -> None:
+        order = Order(oid=self._id("e" if purpose == ENTRY else "x", st, now), symbol=st.symbol, side=sig.side,
+                      qty=qty, limit=sig.limit, reduce_only=purpose == EXIT, purpose=purpose, created_us=now,
+                      reason=reason, seen=self._seen(st, sig, book, fair))
         st.open_orders[order.oid] = order
         st.last_activity_us = now
         self.orders[order.oid] = order
-        trade.orders.append(order)
+        self.counts["entries" if purpose == ENTRY else "exits"] += 1
         self.actions.place(order)
-        return order
 
-    # ---- exits ----
-
-    def _manage(self, st: SymbolState, now: int, fair: Fair | None, new_book: bool = False) -> None:
-        """Exits (3.7) for a symbol that holds a position and has nothing in flight."""
-        if st.open_orders or st.unclear or self.frozen:
-            return
-        trade = st.trade
-        if trade is None:
-            if st.position == 0:
-                return
-            trade = self._adopt(st, now, "untracked_position")
-        if trade.state != HOLDING:
-            return
-        if st.position == 0:
-            self._close_trade(st, now)
-            return
-        book = self.books.get(st.symbol)
-        if book is None:
-            return  # no prices: tick() sends closeAll
-        long = st.position > 0
-        tick = st.spec.tick_size
-        if trade.exit_reason is None:
-            reason, limit = self._exit_decision(st, trade, book, fair, now, long)
-            if reason is None:
-                return
-            trade.exit_reason, trade.exit_started_us = reason, now
-        else:  # an earlier exit did not close it all
-            give_up_us = int(self.x.exit_give_up_s * 1_000_000)
-            small = self._under_minimum(st, book)  # PopDEX refuses small orders (13005): one try, then closeAll
-            tries = 1 if small else self.x.exit_retry_max
-            if trade.exit_failures >= tries or now - trade.exit_started_us >= give_up_us:
-                self._close_all(st, "under_minimum" if small else "exit_failed", now)
-                return
-            if now < trade.next_exit_us and not new_book:
-                return
-            limit = None
-            if fair is not None:
-                rev = find_signal(SELL if long else BUY, book, fair.e_bid, fair.e_ask, self.th[st.symbol], tick)
-                limit = rev.limit if rev is not None else None
-            if limit is None:
-                limit = exit_limit(long, book, self.slip, tick)
-        if limit is None:
-            return
-        self._send(st, trade, EXIT, SELL if long else BUY, abs(st.position), limit, True, now)
-
-    @staticmethod
-    def _under_minimum(st: SymbolState, book: Book) -> bool:
-        """The position is smaller than PopDEX's smallest order (what a small partial fill leaves)."""
-        price = book.best_bid if st.position > 0 else book.best_ask
-        qty = abs(st.position)
-        return qty < st.spec.min_qty or (price is not None and qty * price < st.spec.min_notional)
-
-    def _exit_decision(self, st: SymbolState, trade: Trade, book: Book, fair: Fair | None, now: int,
-                       long: bool) -> tuple[str | None, Decimal | None]:
-        """PROMPT 3.7 (signal.exit_decision, shared with the backtest)."""
-        held_ms = (now - (trade.first_fill_us or trade.opened_us)) / 1000
-        return exit_decision(long, book, fair, self.th[st.symbol], st.spec.tick_size, self.slip, self.stop_frac,
-                             trade.entry_avg(), held_ms, self.x.hold_ms, self.x.hold_max_ms)
+    # ---- closeAllPositions ----
 
     def _close_all(self, st: SymbolState, reason: str, now: int) -> None:
         if not self.risk.can_send(now):
-            return  # tick() tries again
-        trade = st.trade or self._adopt(st, now, reason)
-        trade.state = CLOSING_ALL
-        trade.exit_reason = trade.exit_reason or reason
-        trade.close_all_us = now
-        trade.close_all_tries += 1
-        st.last_activity_us = now
+            return  # tick() or the next price tries again
+        if not st.closing:
+            st.closing, st.closing_tries = reason, 0
+        st.closing_since_us = st.last_activity_us = now
+        st.closing_tries += 1
         self.counts["close_all"] += 1
-        self.actions.alert("close_all", f"{st.symbol}：调用 closeAllPositions（原因：{reason}）",
-                           symbol=st.symbol, trade=trade.id, reason=reason)
+        if reason == "under_minimum":  # what a small partial fill leaves: nothing is wrong
+            self.actions.log({"type": "close_all", "symbol": st.symbol, "reason": reason, "position": st.position})
+        else:
+            self.actions.alert("close_all", f"{st.symbol}：调用 closeAllPositions（原因：{reason}）",
+                               symbol=st.symbol, reason=reason)
         self.actions.close_all(st.symbol)
 
-    def _check_close_all(self, st: SymbolState, trade: Trade, now: int) -> None:
-        if st.position == 0 and not st.open_orders:
-            self._close_trade(st, now)
+    def _check_closing(self, st: SymbolState, now: int) -> None:
+        if st.position == 0 and not st.open_orders and not st.unclear:
+            st.closing = None
             return
-        if now - trade.close_all_us < CLOSE_ALL_WAIT_MS * 1000:
+        if now - st.closing_since_us < CLOSE_ALL_WAIT_MS * 1000:
             return
-        if trade.close_all_tries >= CLOSE_ALL_TRIES:
-            self._stop("close_all_failed", f"{st.symbol}：closeAllPositions 发了 {trade.close_all_tries} 次还没平掉，"
+        if st.closing_tries >= CLOSE_ALL_TRIES:
+            self._stop("close_all_failed", f"{st.symbol}：closeAllPositions 发了 {st.closing_tries} 次还没平掉，"
                                            "停止程序（停止时会再撤单全平一次）")
             return
         self.actions.reconcile_now()
-        self._close_all(st, trade.exit_reason or "close_all_retry", now)
-
-    def _adopt(self, st: SymbolState, now: int, why: str) -> Trade:
-        """A position we have no trade for (REST found it, or an order we did not send): exit it."""
-        trade = Trade(id=self._id("T", st, now), symbol=st.symbol, side=BUY if st.position >= 0 else SELL,
-                      opened_us=now, signal={"adopted": why}, state=HOLDING, first_fill_us=now, note=why)
-        st.trade = trade
-        self.trades[trade.id] = trade
-        if st.position != 0:
-            self.actions.alert("adopt", f"{st.symbol}：有一个程序没跟踪到的仓位 {st.position}（{why}），按平仓规则平掉",
-                               symbol=st.symbol, position=st.position, why=why)
-        return trade
-
-    def _close_trade(self, st: SymbolState, now: int, note: str | None = None) -> None:
-        trade = st.trade
-        if trade is None:
-            return
-        trade.state = CLOSED if trade.first_fill_us else MISSED
-        trade.closed_us = now
-        if note:
-            trade.note = note
-        st.trade = None
-        self.counts[trade.state] += 1
-        self.actions.log(self._trade_row(trade))
+        self._close_all(st, st.closing, now)
 
     # ---- account pushes and send results ----
 
@@ -375,27 +293,13 @@ class Engine:
         if order is None:  # not ours (closeAll has no clientOid): keyed by the exchange's order id
             order = self.orders.get(f"sys:{row.order_id}") or self._outside_order(st, row, now)
         st.last_activity_us = now
-        if not order.first_push_us:
-            order.first_push_us = now
-        filled = Decimal(row.filled_qty or "0")
-        if filled != order.filled:
-            delta = filled - order.filled
-            order.filled = filled
-            order.filled_value = self._filled_value(row, filled, order)
-            st.position += delta if order.side == BUY else -delta
-            trade = self.trades.get(order.trade_id)
-            if trade is not None and order.is_entry and not trade.first_fill_us:
-                trade.first_fill_us = now
-                self._schedule_markouts(trade, now)
-            if order.done:  # a fill after we gave up on this order
-                self._set_unclear(st, "late_fill", now)
-        if row.fee is not None:
-            order.fee = Decimal(row.fee)
+        order.first_push_us = order.first_push_us or now
+        self._count_fill(st, order, row, now)
         order.status = row.status
         if row.block is not None:
             order.block = row.block
         if row.status == "Rejected" and order.state != "final":
-            self._reject(now, f"{order.oid} 被拒：{row.cancel_reason}")
+            self._reject(st, order, now, f"{order.oid} 被拒：{row.cancel_reason}")
         if row.is_final and order.state not in ("final", "rejected"):
             gave_up = order.state == "timeout"
             order.state = "final"
@@ -403,8 +307,29 @@ class Engine:
             st.open_orders.pop(order.oid, None)
             if order.rpc_us or gave_up or order.purpose in (CLOSE_ALL, OUTSIDE):
                 self._log_order(order)  # else when the RPC answer comes (the push can be first)
-            if not gave_up:
-                self._order_done(st, order, now)
+            self.look(st.symbol)  # the next entry may have waited for this one, and so may the exit
+
+    def _count_fill(self, st: SymbolState, order: Order, row: AccountOrder, now: int) -> None:
+        """The pushes carry the filled quantity, value and fee so far: count what is new."""
+        filled = Decimal(row.filled_qty or "0")
+        fee = Decimal(row.fee) if row.fee is not None else order.fee
+        if filled != order.filled:
+            value = self._filled_value(row, filled, order)
+            ended = st.fill(order.side, filled - order.filled, value - order.filled_value, fee - order.fee, now,
+                            lambda: self._id("T", st, now))
+            order.filled, order.filled_value = filled, value
+            if ended is not None:
+                ended.exit_reason = order.reason or order.purpose
+                self._end_round(ended, now)
+            if order.is_entry and not order.first_fill_us:
+                order.first_fill_us = now
+                self.counts["filled"] += 1
+                self.markouts_due += [(now + int(h * 1_000_000), order.oid, h) for h in self.horizons]
+            if order.done:  # a fill after we gave up on this order
+                self._set_unclear(st, "late_fill", now)
+        elif st.round is not None:
+            st.round.fees += fee - order.fee
+        order.fee = fee
 
     @staticmethod
     def _filled_value(row: AccountOrder, filled: Decimal, order: Order) -> Decimal:
@@ -417,48 +342,19 @@ class Engine:
     def _outside_order(self, st: SymbolState, row: AccountOrder, now: int) -> Order:
         """An order we did not send: closeAllPositions while we close all, or anything else
         (then the symbol becomes unclear and REST decides)."""
-        trade = st.trade
-        closing = trade is not None and trade.state == CLOSING_ALL
         order = Order(oid=f"sys:{row.order_id}", symbol=st.symbol,
                       side=BUY if row.side.lower() == "buy" else SELL, qty=Decimal(row.qty or "0"),
                       limit=Decimal(row.price or "0"), reduce_only=row.reduce_only,
-                      purpose=CLOSE_ALL if closing else OUTSIDE, trade_id=trade.id if trade else "",
-                      created_us=now, state="accepted")
+                      purpose=CLOSE_ALL if st.closing else OUTSIDE, created_us=now, state="accepted")
         self.orders[order.oid] = order
-        if trade is not None:
-            trade.orders.append(order)
         if not row.is_final:
             st.open_orders[order.oid] = order
-        if not closing:
+        if not st.closing:
             self.actions.alert("outside_order", f"{st.symbol}：收到一个不是本程序下的订单 "
                                                 f"{row.client_oid or row.order_id}（{row.side} {row.qty}）",
                                symbol=st.symbol, oid=order.oid)
             self._set_unclear(st, "outside_order", now)
         return order
-
-    def _order_done(self, st: SymbolState, order: Order, now: int) -> None:
-        trade = st.trade
-        if trade is None or order.trade_id != trade.id or order.purpose == OUTSIDE:
-            return  # an order we did not send: REST settles the symbol
-        if order.is_entry:
-            if any(o.is_entry and not o.done for o in trade.orders):
-                return
-            trade.entries_done_us = now
-            if trade.entry_qty() > 0:
-                trade.state = HOLDING
-                self._manage(st, now, self.fair_now(st.symbol, now))
-            elif trade.resends >= self.s.max_resends or self.stopping:
-                self._close_trade(st, now)  # missed
-            # else: a resend may still come; tick() ends it after RESEND_WAIT_MS
-        elif trade.state == CLOSING_ALL:
-            if st.position == 0 and not st.open_orders:
-                self._close_trade(st, now)
-        elif st.position == 0 and not st.open_orders:
-            self._close_trade(st, now)
-        else:  # the exit did not close it all: try again on the next block (3.7)
-            trade.exit_failures += 1
-            trade.next_exit_us = now + EXIT_RETRY_MS * 1000
-            self._manage(st, now, self.fair_now(st.symbol, now))
 
     def on_send_result(self, oid: str, result: SendResult) -> None:
         order = self.orders.get(oid)
@@ -499,6 +395,16 @@ class Engine:
             self._stop("send_error", f"发单出错：{type(exc).__name__}: {exc}")
         self._refused(st, order, now, f"{type(exc).__name__}: {exc}", count=False)
 
+    def on_receipt(self, oid: str, info: dict) -> None:
+        """Background receipt check: block, transactionIndex, OrderCreate.succeeded and code."""
+        order = self.orders.get(oid)
+        if order is None:
+            return
+        self.actions.log({"type": "receipt", "oid": oid, "symbol": order.symbol, **info})
+        if info.get("succeeded") is False:  # no order was made, so no push will come for it
+            self._refused(self.states[order.symbol], order, self.clock(),
+                          f"{oid} OrderCreate 失败 code={info.get('code')}", count=True)
+
     def _refused(self, st: SymbolState, order: Order, now: int, why: str, count: bool) -> None:
         if order.done:
             return
@@ -507,18 +413,18 @@ class Engine:
         st.open_orders.pop(order.oid, None)
         self._log_order(order, error=why)
         if count:
-            self._reject(now, why)
-        self._order_done(st, order, now)
+            self._reject(st, order, now, why)
 
-    def on_receipt(self, oid: str, info: dict) -> None:
-        """Background receipt check: block, transactionIndex, OrderCreate.succeeded and code."""
-        order = self.orders.get(oid)
-        if order is None:
-            return
-        order.receipt = info
-        self.actions.log({"type": "receipt", "oid": oid, "trade": order.trade_id, "symbol": order.symbol, **info})
-        if info.get("succeeded") is False and order.status != "Rejected":
-            self._reject(self.clock(), f"{oid} OrderCreate 失败 code={info.get('code')}")
+    def _reject(self, st: SymbolState, order: Order, now: int, why: str) -> None:
+        self.actions.log({"type": "reject", "oid": order.oid, "why": why})
+        if order.reduce_only and st.position == 0:
+            return  # an exit that came after another one had closed the position: normal
+        self.counts["rejects"] += 1
+        if self.risk.note_reject(now):
+            self._stop("too_many_rejects", f"{self.cfg.risk.reject_window_s:g} 秒内被拒超过 "
+                                           f"{self.cfg.risk.reject_limit} 次：停止。请把日志给我看")
+
+    # ---- REST checks ----
 
     def on_position_push(self, row: AccountPosition) -> None:
         st = self.states.get(row.symbol)
@@ -533,10 +439,10 @@ class Engine:
         now = self.clock()
         for sym, st in self.states.items():
             rest = positions.get(sym, ZERO)
-            closing = st.trade is not None and st.trade.state == CLOSING_ALL
-            if st.unclear or closing:
-                recent = [o for o in st.open_orders.values() if now - o.created_us <= ORDER_TIMEOUT_MS * 1000]
-                if recent or now - st.last_activity_us < REST_LAG_MS * 1000:
+            quiet = now - st.last_activity_us >= REST_LAG_MS * 1000
+            if st.unclear or st.closing:
+                recent = any(now - o.created_us <= ORDER_TIMEOUT_MS * 1000 for o in st.open_orders.values())
+                if recent or not quiet:
                     continue  # let orders finish and REST catch up; the next check decides
                 for o in list(st.open_orders.values()):
                     o.state = "timeout"
@@ -544,7 +450,7 @@ class Engine:
                 if st.unclear or rest != st.position:
                     self._take_rest(st, rest, now, st.unclear or "close_all")
                 continue
-            if st.open_orders or now - st.last_activity_us < REST_LAG_MS * 1000 or rest == st.position:
+            if st.open_orders or not quiet or rest == st.position:
                 st.rest_mismatches = 0
                 continue
             st.rest_mismatches += 1
@@ -555,19 +461,21 @@ class Engine:
 
     def _take_rest(self, st: SymbolState, rest: Decimal, now: int, why: str) -> None:
         self.actions.log({"type": "reconcile", "symbol": st.symbol, "ours": st.position, "rest": rest, "why": why})
+        changed = rest != st.position
         st.position = rest
         st.unclear = None
         st.rest_mismatches = 0
         st.pushed_position = None  # an old push must not make it unclear again
-        trade = st.trade
-        if rest == 0:
-            if trade is not None and not st.open_orders:
-                self._close_trade(st, now, note=f"rest:{why}")
-        elif trade is None:
-            self._adopt(st, now, why)
-        elif trade.state == ENTERING:  # the entry filled but we missed the push: an IOC fills when it lands
-            trade.state = HOLDING
-            trade.first_fill_us = trade.first_fill_us or trade.opened_us
+        if not changed:
+            return
+        if st.round is not None:
+            ended, st.round = st.round, None
+            self._end_round(ended, now, note=f"rest:{why}")
+        if rest != 0:  # the exit rule takes it from here; what it cost is not known
+            st.round = Round(self._id("T", st, now), st.symbol, BUY if rest > 0 else SELL, now, in_qty=abs(rest),
+                             price_known=False, note=why)
+            self.actions.alert("adopt", f"{st.symbol}：有一个程序没跟踪到的仓位 {rest}（{why}），按平仓规则平掉",
+                               symbol=st.symbol, position=rest, why=why)
 
     def on_equity(self, equity: Decimal) -> None:
         if self.risk.note_equity(equity):
@@ -580,23 +488,19 @@ class Engine:
         if self.frozen:
             return
         now = self.clock()
-        for sym, st in self.states.items():
-            self.fair[sym].maybe_sample(now, self.books.get(sym), self.quotes.get(sym), self.max_quote_age_us)
+        self.market.sample(now)
+        for st in self.states.values():
             self._check_timeouts(st, now)
-            trade = st.trade
-            closing = trade is not None and trade.state == CLOSING_ALL
-            if closing:
-                self._check_close_all(st, trade, now)
-            elif st.unclear and now - st.unclear_since_us > UNCLEAR_MAX_MS * 1000 and st.busy:
+            if st.closing:
+                self._check_closing(st, now)
+            elif st.unclear and st.busy and now - st.unclear_since_us > UNCLEAR_MAX_MS * 1000:
                 self._close_all(st, f"unclear_{st.unclear}", now)
-            elif st.busy and sym not in self.books and not st.open_orders:
-                self._close_all(st, "no_book", now)  # no prices to exit at
-            elif trade is not None and trade.state == ENTERING:
-                if (not st.open_orders and not st.unclear and trade.entry_qty() == 0
-                        and now - trade.entries_done_us >= RESEND_WAIT_MS * 1000):
-                    self._close_trade(st, now)  # missed
-            else:
-                self._manage(st, now, self.fair_now(sym, now))
+            elif st.position and st.no_book_since_us and now - st.no_book_since_us > NO_BOOK_MAX_MS * 1000:
+                self._close_all(st, "no_book", now)
+            elif st.round is not None and now - st.round.opened_us > (self.cfg.exits.hold_max_ms + STUCK_MS) * 1000:
+                self._close_all(st, "stuck", now)
+            elif st.position:
+                self.look(st.symbol)  # the time limit does not wait for the next price
             self._check_mismatch(st, now)
         self._run_markouts(now)
         self._prune(now)
@@ -623,39 +527,35 @@ class Engine:
             self.actions.log({"type": "unclear", "symbol": st.symbol, "why": why, "position": st.position})
         self.actions.reconcile_now()
 
-    # ---- markouts (1/5/30 s results) and the markout guard (PROMPT 4.4) ----
-
-    def _schedule_markouts(self, trade: Trade, now: int) -> None:
-        for h in self.horizons:
-            self.markouts_due.append((now + int(h * 1_000_000), trade.id, h))
+    # ---- markouts (1/5/30 s results of each filled entry) and the markout guard (PROMPT 4.4) ----
 
     def _run_markouts(self, now: int) -> None:
-        if not any(due <= now for due, _, _ in self.markouts_due):
-            return
         due = [m for m in self.markouts_due if m[0] <= now]
+        if not due:
+            return
         self.markouts_due = [m for m in self.markouts_due if m[0] > now]
-        for _, tid, h in due:
-            trade = self.trades.get(tid)
-            book = self.books.get(trade.symbol) if trade is not None else None
-            avg = trade.entry_avg() if trade is not None else None
+        for _, oid, h in due:
+            order = self.orders.get(oid)
+            book = self.market.books.get(order.symbol) if order is not None else None
+            avg = order.avg_price if order is not None else None
             if book is None or avg is None:
                 continue
-            long = trade.side == BUY
+            long = order.side == BUY
             px = book.best_bid if long else book.best_ask
             if px is None:
                 continue
-            bp = ((px - avg) / avg if long else (avg - px) / avg) / BP - 2 * self.fee_bp
-            self.actions.log({"type": "markout", "trade": tid, "symbol": trade.symbol, "horizon_s": h,
-                              "price": px, "bp": bp})
+            bp = ((px - avg) if long else (avg - px)) / avg / BP - 2 * self.fee_bp
+            self.actions.log({"type": "markout", "oid": oid, "symbol": order.symbol, "horizon_s": h, "price": px,
+                              "bp": bp})
             if h == float(self.cfg.risk.markout_horizon_s):
-                self._markout_guard(self.states[trade.symbol], bp)
+                self._markout_guard(self.states[order.symbol], bp)
 
     def _markout_guard(self, st: SymbolState, bp: Decimal) -> None:
         st.markouts.append(bp)
         n = st.markouts.maxlen
-        if st.disabled or len(st.markouts) < n:
+        if self.cfg.risk.markout_guard_n <= 0 or st.disabled or len(st.markouts) < n:
             return
-        mean = sum(st.markouts, ZERO) / len(st.markouts)
+        mean = sum(st.markouts, ZERO) / n
         if mean < 0:
             st.disabled = "markout"
             self.actions.alert("symbol_off", f"{st.symbol}：最近 {n} 笔开仓的 {self.cfg.risk.markout_horizon_s:g} 秒结果"
@@ -666,40 +566,27 @@ class Engine:
         if now - self._last_prune_us < 5_000_000:
             return
         self._last_prune_us = now
-        cutoff = now - KEEP_TRADES_S * 1_000_000
-        for tid, trade in list(self.trades.items()):
-            if trade.closed_us and trade.closed_us < cutoff:
-                del self.trades[tid]
-                for o in trade.orders:
-                    self.orders.pop(o.oid, None)
+        cutoff = now - KEEP_ORDERS_S * 1_000_000
+        for oid in [oid for oid, o in self.orders.items() if o.final_us and o.final_us < cutoff]:
+            del self.orders[oid]
 
     # ---- stopping ----
 
     def freeze(self) -> None:
         """The runner closes everything itself now (cancelAll + closeAll): the engine sends
-        nothing more, and the closeAll fills that come back still count for the open trades."""
-        now = self.clock()
-        self.stopping = True
+        nothing more, and the closeAll fills that come back still count."""
+        self.stopping = self.frozen = True
         for st in self.states.values():
             if st.busy:
-                trade = st.trade or self._adopt(st, now, "stop")
-                trade.state = CLOSING_ALL
-                trade.exit_reason = trade.exit_reason or "stop"
-        self.frozen = True
+                st.closing = st.closing or "stop"
 
     def finish(self) -> None:
-        """Log the trades that are still open after the final kill."""
+        """Log the rounds that are still open after the final kill."""
         now = self.clock()
         for st in self.states.values():
-            if st.trade is not None:
-                self._close_trade(st, now, note="open_at_stop" if st.position or st.open_orders else "stop")
-
-    def _reject(self, now: int, why: str) -> None:
-        self.counts["rejects"] += 1
-        self.actions.log({"type": "reject", "why": why})
-        if self.risk.note_reject(now):
-            self._stop("too_many_rejects", f"{self.cfg.risk.reject_window_s:g} 秒内被拒超过 "
-                                           f"{self.cfg.risk.reject_limit} 次：停止。请把日志给我看")
+            if st.round is not None:
+                ended, st.round = st.round, None
+                self._end_round(ended, now, note="open_at_stop")
 
     def _stop(self, code: str, text: str, halt: bool = False) -> None:
         if self.stopping:
@@ -710,65 +597,65 @@ class Engine:
 
     # ---- log rows ----
 
-    def _log_signal(self, st: SymbolState, sig: Signal, fair: Fair, quote: Quote, book: Book, now: int,
-                    why: str | None, qty: Decimal | None, trade: Trade | None) -> None:
-        self.counts["signals"] += 1
-        if trade is None and not self.s.require_new_signal:
-            key = (st.symbol, sig.side, why)
-            if now - self._skip_logged.get(key, 0) < SKIP_LOG_US:
-                return
-            self._skip_logged[key] = now
-        self.actions.log({
-            "type": "signal", "symbol": st.symbol, "side": _side_text(sig.side),
-            "decision": "enter" if trade is not None else why, "trade": trade.id if trade else None,
+    def _seen(self, st: SymbolState, sig: Signal, book: Book, fair: Fair | None) -> dict:
+        quote = self.market.quotes.get(st.symbol)
+        if quote is None:  # an exit while Binance is silent
+            quote = Quote(ZERO, ZERO, 0, 0, 0)
+        return {
             "bn": {"bid": quote.bid, "ask": quote.ask, "T": quote.T, "E": quote.E, "recv_us": quote.recv_us},
             "pd": {"bid": book.best_bid, "ask": book.best_ask, "block": book.block, "ts": book.engine_ts,
                    "recv_us": book.recv_us},
-            "r_bid": fair.r_bid, "r_ask": fair.r_ask, "e_bid": fair.e_bid, "e_ask": fair.e_ask,
-            "limit": sig.limit, "take_notional": sig.take_notional, "edge_bp": sig.edge_bp, "qty": qty,
-            "decide_us": self.clock() - quote.recv_us,
-        })
+            "fair": {"bid": fair.bid, "ask": fair.ask} if fair is not None else None,
+            "edge_bp": sig.edge_bp, "take_usd": sig.take_usd,
+            "decide_us": self.clock() - max(quote.recv_us, book.recv_us),
+        }
+
+    def _log_skip(self, st: SymbolState, sig: Signal, why: str, book: Book, fair: Fair, now: int) -> None:
+        key = (st.symbol, sig.side, why)
+        if now - self._skip_logged.get(key, 0) < SKIP_LOG_US:
+            return
+        self._skip_logged[key] = now
+        self.counts["skipped"] += 1
+        self.actions.log({"type": "signal", "symbol": st.symbol, "side": _side_text(sig.side), "decision": why,
+                          "limit": sig.limit, **self._seen(st, sig, book, fair)})
 
     def _log_order(self, order: Order, error: str | None = None) -> None:
         def ms(t: int) -> float | None:
             return round((t - order.sent_us) / 1000, 2) if t and order.sent_us else None
 
         order.logged = True
-        trade = self.trades.get(order.trade_id)
-        bn_recv = trade.signal.get("bn_recv_us") if trade is not None else None
+        saw_us = max(order.seen["bn"]["recv_us"], order.seen["pd"]["recv_us"]) if order.seen else 0
         self.actions.log({
-            "type": "order", "oid": order.oid, "trade": order.trade_id, "symbol": order.symbol,
-            "purpose": order.purpose, "side": _side_text(order.side), "qty": order.qty, "limit": order.limit,
-            "reduce_only": order.reduce_only, "state": order.state, "status": order.status, "filled": order.filled,
-            "avg": order.avg_price, "fee": order.fee, "block": order.block, "tx": order.tx,
-            "created_us": order.created_us, "sent_us": order.sent_us, "rpc_ms": ms(order.rpc_us),
-            "first_push_ms": ms(order.first_push_us), "final_ms": ms(order.final_us),
-            "send_after_bn_us": (order.sent_us - bn_recv) if (order.purpose == ENTRY and bn_recv and order.sent_us) else None,
-            "error": error,
+            "type": "order", "oid": order.oid, "symbol": order.symbol, "purpose": order.purpose, "reason": order.reason,
+            "side": _side_text(order.side), "qty": order.qty, "limit": order.limit, "reduce_only": order.reduce_only,
+            "state": order.state, "status": order.status, "filled": order.filled, "avg": order.avg_price,
+            "fee": order.fee, "block": order.block, "tx": order.tx, "created_us": order.created_us,
+            "sent_us": order.sent_us, "rpc_ms": ms(order.rpc_us), "first_push_ms": ms(order.first_push_us),
+            "final_ms": ms(order.final_us), "send_after_seen_us": order.sent_us - saw_us if saw_us and order.sent_us else None,
+            "seen": order.seen or None, "error": error,
         })
 
-    def _trade_row(self, trade: Trade) -> dict:
-        pnl = trade.pnl()
-        entry_value, exit_qty = trade.entry_value(), trade.exit_qty()
-        return {
-            "type": "trade", "trade": trade.id, "symbol": trade.symbol,
-            "side": "long" if trade.side == BUY else "short", "state": trade.state,
-            "opened_us": trade.opened_us, "first_fill_us": trade.first_fill_us, "closed_us": trade.closed_us,
-            "hold_ms": round((trade.closed_us - trade.first_fill_us) / 1000) if trade.first_fill_us else None,
-            "entry_qty": trade.entry_qty(), "entry_avg": trade.entry_avg(), "exit_qty": exit_qty,
-            "exit_avg": trade.exit_value() / exit_qty if exit_qty else None, "fees": trade.fees(),
-            "pnl_usd": pnl, "pnl_bp": pnl / entry_value / BP if pnl is not None and entry_value else None,
-            "exit_reason": trade.exit_reason, "exit_failures": trade.exit_failures, "resends": trade.resends,
-            "close_all_tries": trade.close_all_tries, "note": trade.note, "signal": trade.signal,
-            "orders": [o.oid for o in trade.orders],
-        }
+    def _end_round(self, rnd: Round, now: int, note: str | None = None) -> None:
+        rnd.closed_us = rnd.closed_us or now
+        rnd.note = note or rnd.note
+        self.counts["rounds"] += 1
+        pnl = rnd.pnl()
+        self.actions.log({
+            "type": "trade", "trade": rnd.id, "symbol": rnd.symbol, "side": "long" if rnd.side == BUY else "short",
+            "opened_us": rnd.opened_us, "closed_us": rnd.closed_us,
+            "hold_ms": round((rnd.closed_us - rnd.opened_us) / 1000),
+            "entry_qty": rnd.in_qty, "entry_avg": rnd.in_value / rnd.in_qty if rnd.in_qty and rnd.price_known else None,
+            "exit_qty": rnd.out_qty, "exit_avg": rnd.out_value / rnd.out_qty if rnd.out_qty else None,
+            "fees": rnd.fees, "pnl_usd": pnl, "pnl_bp": pnl / rnd.in_value / BP if pnl is not None else None,
+            "exit_orders": rnd.exit_orders, "exit_reason": rnd.exit_reason, "note": rnd.note,
+        })
 
     def status(self) -> dict:
         now = self.clock()
         return {
-            "ready": {s: self.fair[s].ratios(now) is not None for s in self.states},
+            "ready": {s: self.market.ready(s, now) for s in self.states},
             "positions": {s: st.position for s, st in self.states.items() if st.position},
-            "open_trades": {s: st.trade.state for s, st in self.states.items() if st.trade},
+            "closing": {s: st.closing for s, st in self.states.items() if st.closing},
             "unclear": {s: st.unclear for s, st in self.states.items() if st.unclear},
             "disabled": {s: st.disabled for s, st in self.states.items() if st.disabled},
             "counts": dict(self.counts), "write_quota": self.risk.write_quota, "weight_used": self.risk.weight_used,

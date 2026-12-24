@@ -53,34 +53,28 @@ class RecordConfig:
 
 @dataclass
 class StrategyConfig:
-    symbols: list[str] = field(default_factory=lambda: ["BTCUSDT", "ETHUSDT"])
-    ratio_window_s: float = 120.0
+    symbols: list[str] = field(
+        default_factory=lambda: ["BTCUSDT", "ETHUSDT", "ENAUSDT", "WLDUSDT", "OPUSDT", "VVVUSDT", "TAOUSDT"]
+    )
+    ratio_window_s: float = 60.0
     ratio_sample_ms: int = 250
     ratio_min_samples: int = 120
-    threshold_bp: float = 10.0
-    threshold_bp_by_symbol: dict[str, float] = field(default_factory=dict)
-    require_new_signal: bool = True
+    entry_margin_bp: float = 10.0
+    entry_margin_bp_by_symbol: dict[str, float] = field(default_factory=dict)
+    resend_step_bp: float = 2.0
     max_feed_lag_ms: float = 100.0
-    max_bn_gap_ms: float = 500.0
     feed_silence_ms: float = 1000.0
     reconnect_warmup_s: float = 10.0
-    min_stale_notional_usd: float = 300.0
-    max_resends: int = 1
 
-    def threshold_for(self, symbol: str) -> float:
-        return float(self.threshold_bp_by_symbol.get(symbol, self.threshold_bp))
+    def entry_margin_for(self, symbol: str) -> float:
+        return float(self.entry_margin_bp_by_symbol.get(symbol, self.entry_margin_bp))
 
 
 @dataclass
 class ExitConfig:
-    exit_mode: str = "taker"
-    hold_ms: int = 2000
     hold_max_ms: int = 10000
     stop_bp: float = 25.0
     exit_slip_bp: float = 5.0
-    maker_wait_ms: int = 1500
-    exit_retry_max: int = 5
-    exit_give_up_s: float = 15.0
 
 
 @dataclass
@@ -95,7 +89,7 @@ class RiskConfig:
     reject_limit: int = 10
     reject_window_s: float = 60.0
     write_quota_reserve: int = 2000
-    max_entries_per_min: int = 30
+    max_entries_per_min: int = 120
     reconcile_s: float = 5.0
     max_ip_weight_used: int = 900
 
@@ -213,10 +207,12 @@ def _build(cls: type, data: dict, path: str) -> Any:
 def validate(cfg: Config) -> None:
     s, e, r = cfg.strategy, cfg.exits, cfg.risk
     problems: list[str] = []
-    if e.exit_mode not in ("taker", "maker_then_taker"):
-        problems.append("exits.exit_mode must be taker or maker_then_taker")
-    if s.threshold_bp <= 0 or any(v <= 0 for v in s.threshold_bp_by_symbol.values()):
-        problems.append("strategy thresholds must be above 0")
+    if s.entry_margin_bp <= 0 or any(v <= 0 for v in s.entry_margin_bp_by_symbol.values()):
+        problems.append("strategy entry margins must be above 0")
+    if s.resend_step_bp <= 0:
+        problems.append("strategy.resend_step_bp must be above 0")
+    if e.hold_max_ms <= 0 or e.stop_bp <= 0 or e.exit_slip_bp < 0:
+        problems.append("exits.hold_max_ms and stop_bp must be above 0, exit_slip_bp 0 or more")
     if s.ratio_sample_ms <= 0 or s.ratio_window_s <= 0:
         problems.append("strategy.ratio_sample_ms and ratio_window_s must be above 0")
     elif s.ratio_min_samples > s.ratio_window_s * 1000 / s.ratio_sample_ms:
@@ -255,6 +251,9 @@ def load_config(path: str | Path | None) -> Config:
         data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
         if not isinstance(data, dict):
             raise ConfigError("the config file must be a mapping of sections")
+        if "threshold_bp" in (data.get("strategy") or {}):
+            raise ConfigError("这份配置还是旧规则的格式。先运行一次（会保留你的账户、金额和亏损上限）："
+                              f"python3 -m popdex_taker --config {path} new-config")
     cfg = _build(Config, data, "")
     validate(cfg)
     apply_network(cfg)

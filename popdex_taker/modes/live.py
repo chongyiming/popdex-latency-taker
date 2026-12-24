@@ -2,10 +2,10 @@
 
     python3 -m popdex_taker [--network testnet] live --live [--confirm-account 0x…] [--duration S]
 
-Before anything is sent: live.enabled is true, --live is given, exits.exit_mode is taker,
-there is no HALT file, the agent key exists and is approved for account.address, and you
-typed that address (or gave --confirm-account). Then: the account must have no position
-and no open order on the traded symbols; one-way mode and the leverage are set.
+Before anything is sent: live.enabled is true, --live is given, there is no HALT file, the
+agent key exists and is approved for account.address, and you typed that address (or gave
+--confirm-account). Then: the account must have no position and no open order on the traded
+symbols; one-way mode and the leverage are set.
 
 Stopping: Ctrl-C, SIGTERM, SIGHUP (unless started with nohup), --duration, or a risk stop.
 The program stops opening, cancels all orders and closes all positions of its symbols
@@ -54,6 +54,7 @@ log = logging.getLogger("live")
 RECEIPT_FIRST_S = 0.3
 RECEIPT_POLLS = 4
 GAS_REFRESH_S = 30.0
+WARM_CONNECTIONS = 4  # orders overlap: this many are kept open, so none waits for a new handshake
 STATUS_EVERY_S = 60.0
 FEED_DOWN_ALERT_S = 10.0
 MIN_RECONCILE_GAP_S = 1.0
@@ -108,6 +109,11 @@ def start_equity(cfg: Config, day: str, equity: Decimal) -> Decimal:
     return equity
 
 
+def counts_text(c: dict) -> str:
+    return (f"开仓单 {c.get('entries', 0)}（成交 {c.get('filled', 0)}），平仓单 {c.get('exits', 0)}，"
+            f"做完 {c.get('rounds', 0)} 轮，被拒 {c.get('rejects', 0)}")
+
+
 def _one_way(mode: str) -> bool:
     return mode.lower().replace("-", "").replace("_", "") == "oneway"
 
@@ -149,8 +155,6 @@ def preflight(cfg: Config, live_flag: bool, confirm_account: str | None,
         raise ToolError("config 里 live.enabled 不是 true。实盘开关只能由你自己在 config/local.yaml 里打开。")
     if not live_flag:
         raise ToolError("要加 --live 才会真实下单。")
-    if cfg.exits.exit_mode != "taker":
-        raise ToolError("exits.exit_mode 现在只做了 taker（maker_then_taker 要先评估，还没实现）。")
     if not cfg.strategy.symbols:
         raise ToolError("strategy.symbols 是空的。")
     reason = halt_reason(cfg)
@@ -172,14 +176,16 @@ def preflight(cfg: Config, live_flag: bool, confirm_account: str | None,
     not_usdt = [s for s in specs if not s.endswith(SETTLE_TOKEN)]
     if not_usdt:
         raise ToolError(f"每日盈亏按 {SETTLE_TOKEN} 算，只能交易 {SETTLE_TOKEN} 结算的品种：{not_usdt}")
-    r = cfg.risk
+    r, s, x = cfg.risk, cfg.strategy, cfg.exits
     print(f"\n即将在 {cfg.account.network.upper()} 真实下单：")
     print(f"  账户 {account}（代理 {key.address}）")
-    print(f"  品种 {', '.join(specs)}；门槛 {cfg.strategy.threshold_bp:g} bp"
-          + (f"（单独设置 {cfg.strategy.threshold_bp_by_symbol}）" if cfg.strategy.threshold_bp_by_symbol else ""))
+    print(f"  品种 {', '.join(specs)}")
+    print(f"  开仓：能比 PopDEX 平时的中间价（按币安现价和最近 {s.ratio_window_s:g} 秒的比例算）好 {s.entry_margin_bp:g} bp 就吃单"
+          + (f"（单独设置 {s.entry_margin_bp_by_symbol}）" if s.entry_margin_bp_by_symbol else ""))
+    print(f"  平仓：PopDEX 的报价回到平时的位置就平；最多拿 {x.hold_max_ms / 1000:g} 秒，或者亏 {x.stop_bp:g} bp，就按市价平")
     print(f"  每笔 {r.order_notional_usd:g} USD；每个品种最多 {r.pos_limit_usd:g}；合计最多 {r.gross_limit_usd:g}；"
           f"杠杆 {r.leverage}")
-    print(f"  每日亏损上限 {r.daily_loss_limit_usd:g} {SETTLE_TOKEN}；持仓 {cfg.exits.hold_ms} ms；止损 {cfg.exits.stop_bp:g} bp")
+    print(f"  每日亏损上限 {r.daily_loss_limit_usd:g} {SETTLE_TOKEN}")
     if confirm_account is None:
         if ask is None:
             if not sys.stdin.isatty():
@@ -227,6 +233,7 @@ class LiveRunner:
     # ---- Actions (called by the engine) ----
 
     def place(self, order: Order) -> None:
+        order.seen["loop_lag_ms"] = self.lag.stall_ms()  # was our program stuck when the price came?
         self._spawn(self._send_order(order))
 
     def close_all(self, symbol: str) -> None:
@@ -244,7 +251,7 @@ class LiveRunner:
 
     def log(self, row: dict) -> None:
         if row.get("type") == "signal":
-            row["loop_lag_ms"] = self.lag.stall_ms()  # was our program stuck when the quote came?
+            row["loop_lag_ms"] = self.lag.stall_ms()
         self.journal.write(row)
 
     def alert(self, code: str, text: str, **fields: Any) -> None:
@@ -430,17 +437,19 @@ class LiveRunner:
         self._guard(self.engine.on_equity, equity)
 
     async def _gas_loop(self) -> None:
-        """PROMPT 3.5: the gas price is refreshed in the background, never on the hot path."""
+        """PROMPT 3.5: the gas price is refreshed in the background, never on the hot path. Asked
+        WARM_CONNECTIONS times at once (weight 1 each), which also keeps that many connections open."""
         while not self.feeds_stop.is_set():
+            answers = await asyncio.gather(*(self.http.rpc("eth_gasPrice", []) for _ in range(WARM_CONNECTIONS)),
+                                           return_exceptions=True)
+            prices = [int(a, 16) for a in answers if isinstance(a, str)]
+            if prices:  # else keep the old value
+                self.sender.gas_price = max(prices)
             try:
                 await asyncio.wait_for(self.feeds_stop.wait(), GAS_REFRESH_S)
                 return
             except asyncio.TimeoutError:
                 pass
-            try:
-                self.sender.gas_price = int(await self.http.rpc("eth_gasPrice", []), 16)
-            except (RateLimited, Blocked, *REST_ERRORS):
-                pass  # keep the old value
 
     async def _status_loop(self) -> None:
         while not self.feeds_stop.is_set():
@@ -453,10 +462,9 @@ class LiveRunner:
             c = s["counts"]
             lag = self.lag.take_period()
             ready = ",".join(k for k, v in s["ready"].items() if v) or "无"
-            log.info("状态：行情 %s；比例就绪 %s；信号 %d，开仓 %d，成交后平仓 %d，没成交 %d，被拒 %d；仓位 %s；"
+            log.info("状态：行情 %s；准备好的币 %s；%s；仓位 %s；"
                      "今天盈亏 %s USDT；写入额度 %s；权重 %s；程序卡顿 ≥10 ms %d 次（最长 %s ms）%s",
-                     self.health() or "正常", ready, c.get("signals", 0),
-                     c.get("entries", 0), c.get("closed", 0), c.get("missed", 0), c.get("rejects", 0),
+                     self.health() or "正常", ready, counts_text(c),
                      s["positions"] or "无", s["day_pnl"], s["write_quota"], s["weight_used"],
                      lag["over_10ms"], lag["max_ms"], f"；关掉的品种 {s['disabled']}" if s["disabled"] else "")
             self.journal.write({"type": "status", **s, "loop_lag": lag})
@@ -660,9 +668,8 @@ class LiveRunner:
             self.journal.write({"type": "stop", "code": self.stop_code, "flat": self.flat_at_end, **s,
                                 "loop_lag": self.lag.take_period()})
             c = s["counts"]
-            self.out(f"已停止（{self.stop_code}）。信号 {c.get('signals', 0)}，开仓 {c.get('entries', 0)}，"
-                     f"成交后平仓 {c.get('closed', 0)}，没成交 {c.get('missed', 0)}，被拒 {c.get('rejects', 0)}；"
-                     f"今天盈亏 {s['day_pnl']} {SETTLE_TOKEN}。日志：{self.journal.path(utc_day(now_us()))}")
+            self.out(f"已停止（{self.stop_code}）。{counts_text(c)}；今天盈亏 {s['day_pnl']} {SETTLE_TOKEN}。"
+                     f"日志：{self.journal.path(utc_day(now_us()))}")
             if self.halted:
                 self.out(f"⛔ 已写入 {halt_path(cfg)}。确认原因后删掉它才能再启动。")
         user_stop = self.stop_code in ("duration",) or str(self.stop_code).startswith("signal_")

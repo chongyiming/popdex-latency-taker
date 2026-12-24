@@ -59,9 +59,6 @@ class PreflightTest(unittest.TestCase):
 
     def test_gates(self):
         self.assertIn("--live", self.refused(live_flag=False))
-        self.cfg.exits.exit_mode = "maker_then_taker"
-        self.assertIn("taker", self.refused())
-        self.cfg.exits.exit_mode = "taker"
         write_halt(self.cfg, "daily_loss")
         self.assertIn("HALT", self.refused())
         halt_path(self.cfg).unlink()
@@ -108,18 +105,18 @@ class ReportNetworkTest(unittest.TestCase):
         t = 1797820000000000
         day = utc_day(t)
         with tempfile.TemporaryDirectory() as tmp:
-            old = {"type": "signal", "symbol": "ETHUSDT", "decision": "enter", "t": t}  # written before the tag
+            old = {"type": "signal", "symbol": "ETHUSDT", "decision": "lag", "t": t}  # written before the tag
             (Path(tmp) / f"live_{day}.jsonl").write_text(json.dumps(old) + "\n")
             for net in ("testnet", "mainnet", "mainnet"):
                 journal = Journal(tmp, tags={"net": net})
-                journal.write({"type": "signal", "symbol": "ETHUSDT", "decision": "enter", "t": t + 1})
+                journal.write({"type": "signal", "symbol": "ETHUSDT", "decision": "lag", "t": t + 1})
                 journal.flush()
             testnet = report_for_day(tmp, day, "testnet")[1]
             mainnet = report_for_day(tmp, day, "mainnet")[1]
             everything = report_for_day(tmp, day)[1]
-        self.assertEqual((testnet["signals"], testnet["other_network_rows"]), (2, 2))
-        self.assertEqual((mainnet["signals"], mainnet["other_network_rows"]), (2, 2))
-        self.assertEqual((everything["signals"], everything["other_network_rows"]), (4, 0))
+        self.assertEqual((testnet["skipped"], testnet["other_network_rows"]), ({"lag": 2}, 2))
+        self.assertEqual((mainnet["skipped"], mainnet["other_network_rows"]), ({"lag": 2}, 2))
+        self.assertEqual((everything["skipped"], everything["other_network_rows"]), ({"lag": 4}, 0))
         text = format_report(mainnet, day, "mainnet")
         self.assertIn("mainnet", text.splitlines()[0])
         self.assertIn("另有 2 行是 testnet 的记录", text)
@@ -152,7 +149,7 @@ class LiveTest(unittest.TestCase):
         cfg.strategy.symbols = ["BTCUSDT"]
         cfg.strategy.ratio_min_samples = 8  # 2 s of samples instead of 30 s
         cfg.strategy.reconnect_warmup_s = 0.3
-        cfg.exits.hold_ms = 400
+        cfg.risk.max_pos_notional_usd = 200.0  # room for one order at a time
         cfg.risk.daily_loss_limit_usd = 50.0
         self.cfg = cfg
         self.specs = {"BTCUSDT": parse_symbols({"code": "200", "data": list(SYMBOLS.values())})["BTCUSDT"]}
@@ -183,13 +180,15 @@ class LiveTest(unittest.TestCase):
             preflight(self.cfg, True, "0x" + "cd" * 20)
         self.assertEqual(self.pd.calls, [])  # nothing was sent
 
-    def test_one_trade_then_stop_flat(self):
+    def test_in_and_out_then_stop_flat(self):
         async def scenario():
             runner = self.runner()
             task = asyncio.create_task(runner.run(handle_signals=False))
             await wait_until(lambda: runner.engine.ready("BTCUSDT") and runner.health() is None, 15, "warm-up")
             self.bn.set_quote("BTCUSDT", "88300", "88310")  # Binance jumps, the PopDEX ask 88010 is stale
-            await wait_until(lambda: runner.engine.counts["closed"] == 1, 10, "the trade to close")
+            await wait_until(lambda: runner.engine.counts["filled"] == 1, 10, "the entry to fill")
+            self.pd.set_book("BTCUSDT", [["88301", "1"]], [["88311", "1"]])  # PopDEX catches up
+            await wait_until(lambda: runner.engine.counts["rounds"] == 1, 10, "the position to be closed")
             runner.request_stop("signal_SIGINT")
             return runner, await asyncio.wait_for(task, 20)
 
@@ -202,22 +201,22 @@ class LiveTest(unittest.TestCase):
         self.assertEqual(self.pd.leverage["BTCUSDT"], self.cfg.risk.leverage)
         entry, exit_ = self.pd.placed[0], self.pd.placed[1]
         self.assertEqual((entry["side"], entry["price"], entry["qty"], entry["reduce_only"]),
-                         ("Buy", Decimal("88211"), Decimal("0.0022"), False))
+                         ("Buy", Decimal("88216"), Decimal("0.0022"), False))
         self.assertTrue(entry["clientOid"].startswith("e20000x"))
-        self.assertEqual((exit_["side"], exit_["price"], exit_["reduce_only"]), ("Sell", Decimal("87956"), True))
+        self.assertEqual((exit_["side"], exit_["price"], exit_["reduce_only"]), ("Sell", Decimal("88300"), True))
         self.assertTrue(all(o["tif"] == E.IOC and o["stp"] == E.STP_CANCEL_TAKER for o in self.pd.placed))
-        self.assertEqual(len(self.pd.placed), 2)  # the same stale level is not a new signal
+        self.assertEqual(len(self.pd.placed), 2)
         self.assertEqual(self.pd.positions.get("BTCUSDT", 0), 0)
         self.assertIn("cancelAllOrders", self.pd.calls)
         self.assertIn("closeAllPositions", self.pd.calls)
 
         rows = self.rows()
         types = [r["type"] for r in rows]
-        for kind in ("start", "day", "signal", "order", "trade", "kill", "stop"):
+        for kind in ("start", "day", "order", "receipt", "trade", "kill", "stop"):
             self.assertIn(kind, types)
         trade = next(r for r in rows if r["type"] == "trade")
-        self.assertEqual((trade["state"], trade["exit_reason"], trade["entry_qty"]), ("closed", "hold", "0.0022"))
-        self.assertLess(Decimal(trade["pnl_usd"]), 0)  # bought 88010, sold 88000, paid two fees
+        self.assertEqual((trade["exit_reason"], trade["entry_qty"], trade["exit_orders"]), ("fair", "0.0022", 1))
+        self.assertGreater(Decimal(trade["pnl_usd"]), 0)  # bought 88010, sold 88301, paid two fees
         orders = [r for r in rows if r["type"] == "order"]
         self.assertTrue(all(o["tx"] and o["rpc_ms"] is not None for o in orders))
         self.assertTrue(rows[-1]["flat"])
@@ -226,18 +225,18 @@ class LiveTest(unittest.TestCase):
         self.assertEqual((day["start_equity"], day["equity"]), ("100.00", "100.00"))  # USDT, not the USD 99.94
         self.assertIn("今天开始时 USDT 权益 100.00", "\n".join(self.lines))
 
-        signal = next(r for r in rows if r["type"] == "signal")
-        self.assertIsInstance(signal["loop_lag_ms"], float)  # our own stall when the quote came
+        self.assertIsInstance(orders[0]["seen"]["loop_lag_ms"], float)  # our own stall when the price came
         self.assertTrue(any(r["type"] == "status" and r["loop_lag"]["n"] > 0 for r in rows))
         self.assertGreater(rows[-1]["loop_lag"]["n"], 0)  # the stop row sums up the rest
 
         report = build_report(rows)
-        self.assertEqual((report["entries"], report["filled_trades"], report["fill_rate"]), (1, 1, 1.0))
-        self.assertEqual(report["exit_reasons"], {"hold": 1})
+        self.assertEqual((report["entries"], report["filled"], report["fill_rate"], report["total"]["rounds"]),
+                         (1, 1, 1.0, 1))
+        self.assertEqual(report["exit_reasons"], {"fair": 1})
         self.assertEqual(report["landing"]["n"], 1)  # the entry's block against the signal's book
         self.assertIsNotNone(report["loop_lag"])
         text = format_report(report, "test")
-        self.assertIn("开仓 1", text)
+        self.assertIn("开仓单 1 笔（成交 1）", text)
         self.assertIn("开仓落块", text)
         self.assertEqual(json.loads(dumps(report))["landing"], report["landing"])  # the --out file
 
@@ -249,7 +248,9 @@ class LiveTest(unittest.TestCase):
             # another taker is first: 8.8 USDT of the stale ask is left (we still see 1 BTC)
             self.pd.books["BTCUSDT"]["asks"] = [[Decimal("88010"), Decimal("0.0001")], [Decimal("88400"), Decimal(1)]]
             self.bn.set_quote("BTCUSDT", "88300", "88310")
-            await wait_until(lambda: runner.engine.counts["closed"] == 1, 10, "the trade to close")
+            await wait_until(lambda: runner.engine.counts["filled"] == 1, 10, "the entry to fill")
+            self.pd.set_book("BTCUSDT", [["88301", "1"]], [["88311", "1"]])  # PopDEX catches up
+            await wait_until(lambda: runner.engine.counts["rounds"] == 1, 10, "the position to be closed")
             self.assertFalse(task.done())
             runner.request_stop("signal_SIGINT")
             return runner, await asyncio.wait_for(task, 20)
@@ -257,14 +258,13 @@ class LiveTest(unittest.TestCase):
         runner, code = asyncio.run(scenario())
         self.assertEqual(code, 0, "\n".join(self.lines))
         self.assertTrue(runner.flat_at_end)
-        self.assertEqual([(o["side"], o["qty"], o["reduce_only"]) for o in self.pd.placed],
-                         [("Buy", Decimal("0.0022"), False), ("Sell", Decimal("0.0001"), True)])  # rejected: 13005
+        self.assertEqual([(o["side"], o["qty"]) for o in self.pd.placed], [("Buy", Decimal("0.0022"))])
         self.assertEqual(self.pd.positions["BTCUSDT"], 0)
         rows = self.rows()
         self.assertEqual([(r["purpose"], r["status"]) for r in rows if r["type"] == "order"],
-                         [("entry", "PartiallyFilledCancelled"), ("exit", "Rejected"), ("close_all", "FullyFilled")])
+                         [("entry", "PartiallyFilledCancelled"), ("close_all", "FullyFilled")])  # under 10 USDT
         trade = next(r for r in rows if r["type"] == "trade")
-        self.assertEqual((trade["entry_qty"], trade["exit_qty"], trade["close_all_tries"]), ("0.0001", "0.0001", 1))
+        self.assertEqual((trade["entry_qty"], trade["exit_qty"], trade["exit_reason"]), ("0.0001", "0.0001", "close_all"))
 
     def test_daily_loss_stops_and_writes_halt(self):
         self.cfg.risk.reconcile_s = 0.3

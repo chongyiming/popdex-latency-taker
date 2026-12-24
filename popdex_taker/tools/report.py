@@ -4,14 +4,17 @@
 
 --days N puts N UTC days ending with --date in one report (a run over midnight has two logs).
 
-Counts, fill rate, PnL after fees, fees, per symbol, exit reasons, 1/5/30 s results,
-skipped signals by reason (the opportunities we passed on), alerts, and the latencies:
-the Binance delay split into Binance's own part (E − T) and the way to us (receipt − E),
-our own stalls (loop_lag.py), and where each entry landed: the block after the send
-(1 = the first block made after sending) and "blocks late" k as the backtest counts it,
-with the fill rate at each k, to compare with the backtest's optimistic and conservative ones.
-The JSON (--out) also has one joined row per trade: signal, orders, receipt, landing, exit,
-PnL and markouts together.
+  chances  entry orders on the same symbol and side with less than 1 s between them count as
+           one: the program sends again while a price is there. The fill rate is per chance
+  rounds   flat to flat, with the PnL after fees
+
+Then per symbol, exit reasons, 1/5/30 s results, the reasons not to enter, alerts, and the
+latencies: the Binance delay split into Binance's own part (E − T) and the way to us
+(receipt − E), our own stalls (loop_lag.py), and where each entry order landed: the block
+after the send (1 = the first block made after sending) and "blocks late" k as the backtest
+counts it, with the fills at each k, to compare with the backtest.
+The JSON (--out) also has one row per entry order (what we saw, where it landed, its results)
+and one per round. Logs of the old rule (before 2026-12-25) are read too.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from ..journal import read_journal, utc_day
+from ..strategy.names import EXIT_NAMES, SKIP_NAMES
 from ..util import now_us
 
 
@@ -66,14 +70,15 @@ def histogram(values: Iterable[int]) -> dict[str, int] | None:
 
 
 BLOCK_MS_FALLBACK = 108.7  # PopDEX mainnet; used when the log has too few book blocks to measure it
-ROUGH_BLOCKS = 30  # the signal's book was older than this many blocks: the landing estimate is rough
+ROUGH_BLOCKS = 30  # the book we saw was older than this many blocks: the landing estimate is rough
+CHANCE_GAP_US = 1_000_000
 
 
-def block_interval_ms(signals: list[dict]) -> float | None:
-    """Time per block, from the books in the signal rows (block number and block time): the
-    median over neighbouring pairs, so a pause of the chain does not count."""
+def block_interval_ms(seen: list[dict]) -> float | None:
+    """Time per block, from the books we saw (block number and block time): the median over
+    neighbouring pairs, so a pause of the chain does not count."""
     books = set()
-    for s in signals:
+    for s in seen:
         pd = s.get("pd") or {}
         if pd.get("block") and pd.get("ts"):
             books.add((pd["block"], pd["ts"]))
@@ -82,12 +87,12 @@ def block_interval_ms(signals: list[dict]) -> float | None:
     return round(statistics.median(steps), 1) if steps else None
 
 
-def landing(order: dict, signal: dict | None, receipt: dict | None, block_ms: float) -> dict | None:
-    """Where an entry landed, from the signal's book (its block, block time and when we got it)
+def landing(order: dict, seen: dict | None, receipt: dict | None, block_ms: float) -> dict | None:
+    """Where an entry landed, from the book we saw (its block, block time and when we got it)
     and the order's block:
       nth  the block after the send: 1 = the first block made after sending
       k    blocks after the newest block we had seen when sending (the backtest's k)"""
-    pd = (signal or {}).get("pd") or {}
+    pd = (seen or {}).get("pd") or {}
     block = (receipt or {}).get("block") or order.get("block")
     sent_us = order.get("sent_us")
     if not (block and sent_us and pd.get("block") and pd.get("ts") and pd.get("recv_us")):
@@ -98,53 +103,89 @@ def landing(order: dict, signal: dict | None, receipt: dict | None, block_ms: fl
             "rough": block - pd["block"] > ROUGH_BLOCKS}
 
 
+def _old_rows(rows: list[dict]) -> list[dict]:
+    """The old rule tied its signal, orders and results together with a trade id. Give its rows
+    the new shape: what we saw is part of the order, results go by order id, and a trade that
+    did not fill is no round."""
+    entered = {r.get("trade"): r for r in rows if r.get("type") == "signal" and r.get("decision") == "enter"}
+    if not entered:
+        return rows
+    out, first = [], {}  # first: trade id -> its first entry order that filled
+    for r in rows:
+        kind, trade = r.get("type"), r.get("trade")
+        if kind == "order" and "seen" not in r:
+            entry = r.get("purpose") in ("entry", "resend")
+            r = {**r, "purpose": "entry" if entry else r.get("purpose"), "seen": entered.get(trade) if entry else None,
+                 "send_after_seen_us": r.get("send_after_bn_us")}
+            if entry and _dec(r.get("filled")) > 0:
+                first.setdefault(trade, r.get("oid"))
+        elif kind == "markout" and "oid" not in r:
+            r = {**r, "oid": first.get(trade)}
+        elif (kind == "signal" and r.get("decision") == "enter") or (kind == "trade" and r.get("state") == "missed"):
+            continue
+        out.append(r)
+    return out
+
+
+def _chances(entries: list[dict]) -> list[list[dict]]:
+    """Entry orders grouped by chance: the same symbol and side, less than 1 s after the last."""
+    groups, last = [], {}
+    for o in sorted(entries, key=_sent):
+        key = (o.get("symbol"), o.get("side"))
+        if key in last and _sent(o) - _sent(last[key][-1]) <= CHANCE_GAP_US:
+            last[key].append(o)
+        else:
+            last[key] = [o]
+            groups.append(last[key])
+    return groups
+
+
+def _sent(order: dict) -> int:
+    return order.get("created_us") or order.get("sent_us") or 0
+
+
+def _filled(order: dict) -> bool:
+    return _dec(order.get("filled")) > 0
+
+
 def build_report(rows: list[dict]) -> dict:
     by_type: dict[str, list[dict]] = defaultdict(list)
-    for row in rows:
+    for row in _old_rows(rows):
         by_type[row.get("type", "?")].append(row)
-    signals, orders, trades = by_type["signal"], by_type["order"], by_type["trade"]
+    skipped, orders, rounds = by_type["signal"], by_type["order"], by_type["trade"]
     receipts = {r.get("oid"): r for r in by_type["receipt"]}
-    signal_by_trade = {s["trade"]: s for s in signals if s.get("trade")}
-    orders_by_trade: dict[str, list[dict]] = defaultdict(list)
-    for o in orders:
-        orders_by_trade[o.get("trade")].append(o)
     markouts: dict[str, dict] = defaultdict(dict)
     for m in by_type["markout"]:
-        markouts[m.get("trade")][f"{_num(m.get('horizon_s')):g}s"] = _num(m.get("bp"))
-
-    entry_orders = [o for o in orders if o.get("purpose") in ("entry", "resend")]
-    first_entries = [o for o in orders if o.get("purpose") == "entry"]
-    filled_trades = [t for t in trades if t.get("state") == "closed" and _dec(t.get("entry_qty")) > 0]
-    pnl_known = [t for t in filled_trades if t.get("pnl_usd") is not None]
+        markouts[m.get("oid")][f"{_num(m.get('horizon_s')):g}s"] = _num(m.get("bp"))
+    entries = [o for o in orders if o.get("purpose") == "entry"]
+    chances = _chances(entries)
+    seen = [o["seen"] for o in entries if o.get("seen")] + skipped
 
     def money(ts: list[dict]) -> dict:
-        pnl = sum((_dec(t.get("pnl_usd")) for t in ts if t.get("pnl_usd") is not None), Decimal(0))
-        fees = sum((_dec(t.get("fees")) for t in ts), Decimal(0))
+        known = [t for t in ts if t.get("pnl_usd") is not None]
         volume = sum((_dec(t.get("entry_avg")) * _dec(t.get("entry_qty")) for t in ts), Decimal(0))
-        return {"trades": len(ts), "pnl_usd": round(float(pnl), 4), "fees_usd": round(float(fees), 4),
-                "entry_volume_usd": round(float(volume), 2),
-                "pnl_bp": spread(t.get("pnl_bp") for t in ts),
-                "wins": sum(1 for t in ts if _dec(t.get("pnl_usd")) > 0)}
+        return {"rounds": len(ts), "wins": sum(1 for t in known if _dec(t["pnl_usd"]) > 0),
+                "pnl_usd": round(float(sum((_dec(t["pnl_usd"]) for t in known), Decimal(0))), 4),
+                "fees_usd": round(float(sum((_dec(t.get("fees")) for t in ts), Decimal(0))), 4),
+                "entry_volume_usd": round(float(volume), 2), "pnl_bp": spread(t.get("pnl_bp") for t in known),
+                "pnl_unknown": len(ts) - len(known)}
 
     per_symbol = {}
-    for sym in sorted({t.get("symbol") for t in trades} | {s.get("symbol") for s in signals}):
-        sym_first = [o for o in first_entries if o.get("symbol") == sym]
-        sym_trades = [t for t in pnl_known if t.get("symbol") == sym]
+    for sym in sorted({x.get("symbol") for x in entries + rounds + skipped if x.get("symbol")}):
+        mine = [o for o in entries if o.get("symbol") == sym]
         per_symbol[sym] = {
-            "signals": sum(1 for s in signals if s.get("symbol") == sym),
-            "entries": len(sym_first),
-            "filled": sum(1 for t in filled_trades if t.get("symbol") == sym),
-            **money(sym_trades),
-            "markout_5s_bp": spread(markouts[t["trade"]].get("5s") for t in sym_trades),
+            "chances": sum(1 for c in chances if c[0].get("symbol") == sym),
+            "entries": len(mine), "filled": sum(map(_filled, mine)),
+            **money([t for t in rounds if t.get("symbol") == sym]),
+            "markout_5s_bp": spread(markouts[o.get("oid")].get("5s") for o in mine if o.get("oid") in markouts),
         }
 
-    block_ms = block_interval_ms(signals)
+    block_ms = block_interval_ms(seen)
     landings: dict[str, dict] = {}
-    for o in entry_orders:
-        land = landing(o, signal_by_trade.get(o.get("trade")), receipts.get(o.get("oid")),
-                       block_ms or BLOCK_MS_FALLBACK)
+    for o in entries:
+        land = landing(o, o.get("seen"), receipts.get(o.get("oid")), block_ms or BLOCK_MS_FALLBACK)
         if land is not None:
-            landings[o.get("oid")] = {**land, "filled": _dec(o.get("filled")) > 0}
+            landings[o.get("oid")] = {**land, "filled": _filled(o)}
     by_k: dict[int, dict[str, int]] = {}
     for x in landings.values():
         row = by_k.setdefault(x["k"], {"sent": 0, "filled": 0})
@@ -156,48 +197,29 @@ def build_report(rows: list[dict]) -> dict:
     loop_lag = {"n": sum(x.get("n", 0) for x in lags), "over_10ms": sum(x.get("over_10ms", 0) for x in lags),
                 "over_50ms": sum(x.get("over_50ms", 0) for x in lags),
                 "max_ms": max(x.get("max_ms", 0) for x in lags)} if lags else None
-    bns = [s["bn"] for s in signals
+    bns = [s["bn"] for s in seen
            if isinstance(s.get("bn"), dict) and s["bn"].get("T") and s["bn"].get("E") and s["bn"].get("recv_us")]
-
-    joined = []
-    for t in trades:
-        sig = signal_by_trade.get(t.get("trade"), {})
-        os_ = orders_by_trade.get(t.get("trade"), [])
-        joined.append({
-            **{k: t.get(k) for k in ("trade", "symbol", "side", "state", "entry_qty", "entry_avg", "exit_qty",
-                                     "exit_avg", "fees", "pnl_usd", "pnl_bp", "exit_reason", "hold_ms", "resends",
-                                     "note")},
-            "signal": {k: sig.get(k) for k in ("t", "bn", "pd", "r_bid", "r_ask", "e_bid", "e_ask", "limit", "qty",
-                                               "edge_bp", "take_notional", "decide_us", "loop_lag_ms")} if sig else None,
-            "orders": [{k: o.get(k) for k in ("oid", "purpose", "side", "qty", "limit", "status", "filled", "avg",
-                                              "fee", "block", "tx", "sent_us", "rpc_ms", "first_push_ms", "final_ms",
-                                              "send_after_bn_us", "error")}
-                       | ({"receipt_block": receipts[o["oid"]].get("block"),
-                           "tx_index": receipts[o["oid"]].get("index")} if o.get("oid") in receipts else {})
-                       | ({"landing": landings[o["oid"]]} if o.get("oid") in landings else {})
-                       for o in os_],
-            "markout_bp": markouts.get(t.get("trade")) or None,
-        })
+    filled_chances = sum(1 for c in chances if any(map(_filled, c)))
 
     return {
-        "signals": len(signals),
-        "signal_decisions": counts(s.get("decision") for s in signals),
-        "entries": len(first_entries),
-        "resends": sum(1 for o in orders if o.get("purpose") == "resend"),
-        "filled_trades": len(filled_trades),
-        "missed_trades": sum(1 for t in trades if t.get("state") == "missed"),
-        "fill_rate": round(len(filled_trades) / len(first_entries), 3) if first_entries else None,
-        "total": money(pnl_known),
-        "pnl_unknown_trades": len(filled_trades) - len(pnl_known),
+        "chances": len(chances),
+        "filled_chances": filled_chances,
+        "fill_rate": round(filled_chances / len(chances), 3) if chances else None,
+        "entries": len(entries),
+        "filled": sum(map(_filled, entries)),
+        "exits": sum(1 for o in orders if o.get("purpose") == "exit"),
+        "skipped": counts(s.get("decision") for s in skipped),
+        "total": money(rounds),
         "per_symbol": per_symbol,
-        "exit_reasons": counts(t.get("exit_reason") for t in filled_trades),
-        "markout_bp": {h: spread(markouts[t["trade"]].get(h) for t in filled_trades) for h in ("1s", "5s", "30s")},
+        "exit_reasons": counts(t.get("exit_reason") for t in rounds),
+        "hold_ms": spread(t.get("hold_ms") for t in rounds),
+        "markout_bp": {h: spread(m.get(h) for m in markouts.values()) for h in ("1s", "5s", "30s")},
         "latency": {
             "binance_inside_ms": spread(b["E"] - b["T"] for b in bns),
             "binance_to_us_ms": spread(b["recv_us"] / 1000 - b["E"] for b in bns),
-            "loop_lag_at_signal_ms": spread(s.get("loop_lag_ms") for s in signals),
-            "decide_us": spread(s.get("decide_us") for s in signals),
-            "send_after_binance_us": spread(o.get("send_after_bn_us") for o in entry_orders),
+            "loop_lag_at_signal_ms": spread(s.get("loop_lag_ms") for s in seen),
+            "decide_us": spread(s.get("decide_us") for s in seen),
+            "send_after_seen_us": spread(o.get("send_after_seen_us") for o in entries),
             "rpc_ms": spread(o.get("rpc_ms") for o in orders),
             "first_push_ms": spread(o.get("first_push_ms") for o in orders),
             "final_push_ms": spread(o.get("final_ms") for o in orders),
@@ -218,7 +240,11 @@ def build_report(rows: list[dict]) -> dict:
         "alerts": counts(a.get("code") for a in by_type["alert"]),
         "alert_texts": [a.get("text") for a in by_type["alert"]][-20:],
         "stops": [{"code": s.get("code"), "flat": s.get("flat")} for s in stops],
-        "trades": joined,
+        "entry_orders": [{**o, "receipt_block": receipts.get(o.get("oid"), {}).get("block"),
+                          "tx_index": receipts.get(o.get("oid"), {}).get("index"),
+                          "landing": landings.get(o.get("oid")), "markout_bp": markouts.get(o.get("oid"))}
+                         for o in entries],
+        "rounds": rounds,
     }
 
 
@@ -254,6 +280,10 @@ def spread_text(d: dict | None, unit: str = "") -> str:
             f"最大 {d['max']:g}{unit}（{d['n']} 个）")
 
 
+def _named(found: dict, names: dict) -> str:
+    return "，".join(f"{names.get(k, k)} {n}" for k, n in found.items()) or "—"
+
+
 def format_report(rep: dict, day: str, network: str | None = None) -> str:
     sp = spread_text
     t, lat, land, lag = rep["total"], rep["latency"], rep["landing"], rep["loop_lag"]
@@ -267,40 +297,43 @@ def format_report(rep: dict, day: str, network: str | None = None) -> str:
     days = rep.get("days") or [day]
     title = day if len(days) == 1 else f"{days[0]} 到 {days[-1]}"
     again = f"--date {day}" + (f" --days {len(days)}" if len(days) > 1 else "")
+    rate = f"{rep['fill_rate']:.1%}" if rep["fill_rate"] is not None else "—"
     lines = [
         f"== live 日报 {title}（UTC{'，' + network if network else ''}） ==",
         *([f"（另有 {rep['other_network_rows']} 行是 {other} 的记录；要看的话：python3 -m popdex_taker "
            f"--network {other} report {again}）"] if rep.get("other_network_rows") else []),
-        f"信号 {rep['signals']}；开仓 {rep['entries']}（补发 {rep['resends']}）；成交 {rep['filled_trades']}，"
-        f"没成交 {rep['missed_trades']}；成交率 {rep['fill_rate'] if rep['fill_rate'] is not None else '—'}",
-        f"扣费后盈亏 {t['pnl_usd']:+.4f} USDT（手续费 {t['fees_usd']:.4f}，开仓金额 {t['entry_volume_usd']:.0f}，"
-        f"赚钱的 {t['wins']}/{t['trades']}）" + (f"；另有 {rep['pnl_unknown_trades']} 笔盈亏不全" if rep['pnl_unknown_trades'] else ""),
-        f"每笔扣费后 bp：{sp(t['pnl_bp'])}",
+        f"机会 {rep['chances']} 次（同一个币同一边连着发的单算一次），抢到 {rep['filled_chances']} 次，成交率 {rate}；"
+        f"开仓单 {rep['entries']} 笔（成交 {rep['filled']}），平仓单 {rep['exits']} 笔",
+        f"做完 {t['rounds']} 轮，扣费后盈亏 {t['pnl_usd']:+.4f} USDT（手续费 {t['fees_usd']:.4f}，"
+        f"开仓金额 {t['entry_volume_usd']:.0f}，赚钱的 {t['wins']}/{t['rounds']}）"
+        + (f"；其中 {t['pnl_unknown']} 轮盈亏不全" if t["pnl_unknown"] else ""),
+        f"每轮扣费后 bp：{sp(t['pnl_bp'])}",
+        f"每轮拿了多久：{sp(rep['hold_ms'], ' ms')}",
+        f"平仓原因：{_named(rep['exit_reasons'], EXIT_NAMES)}",
         "",
         "按品种：",
     ]
     for sym, s in rep["per_symbol"].items():
-        lines.append(f"  {sym:<10} 信号 {s['signals']}，开仓 {s['entries']}，成交 {s['filled']}，"
+        lines.append(f"  {sym:<10} 机会 {s['chances']}，开仓单 {s['entries']}，成交 {s['filled']}，做完 {s['rounds']} 轮，"
                      f"盈亏 {s['pnl_usd']:+.4f}，手续费 {s['fees_usd']:.4f}，5 秒结果 {sp(s['markout_5s_bp'], ' bp')}")
     lines += [
         "",
-        f"平仓原因：{rep['exit_reasons'] or '—'}",
-        f"结果（扣两次手续费后，bp）：1 秒 {sp(rep['markout_bp']['1s'])}；5 秒 {sp(rep['markout_bp']['5s'])}；"
+        f"开仓后的结果（扣两次手续费后，bp）：1 秒 {sp(rep['markout_bp']['1s'])}；5 秒 {sp(rep['markout_bp']['5s'])}；"
         f"30 秒 {sp(rep['markout_bp']['30s'])}",
         "",
         "延迟：",
         f"  币安内部（E−T）{sp(lat['binance_inside_ms'], ' ms')}",
         f"  币安到我们（收到−E）{sp(lat['binance_to_us_ms'], ' ms')}",
         f"  程序卡顿：信号时 {sp(lat['loop_lag_at_signal_ms'], ' ms')}；{lag_text}",
-        f"  收到币安到发出 {sp(lat['send_after_binance_us'], ' µs')}",
+        f"  收到行情到发出 {sp(lat['send_after_seen_us'], ' µs')}",
         f"  RPC 返回 {sp(lat['rpc_ms'], ' ms')}；第一个推送 {sp(lat['first_push_ms'], ' ms')}；"
         f"最终推送 {sp(lat['final_push_ms'], ' ms')}",
         f"  开仓落块（1 = 发出后的第一个块）：成交的 {land['filled_nth'] or '—'}，没成交的 {land['missed_nth'] or '—'}；"
         f"发出到落块 {sp(land['land_ms'], ' ms')}",
         f"  晚几个区块 k（落块 − 发单时见到的最新块，就是回测里的 k）：{land['k'] or '—'}（{interval}{rough}）",
-        f"  各 k 的成交（成交/下单，含补发）：{by_k or '—'}",
+        f"  各 k 的成交（成交/开仓单）：{by_k or '—'}",
         "",
-        f"信号的处理结果（enter = 下单；其他是没下单的原因）：{rep['signal_decisions'] or '—'}",
+        f"有机会但没下单（每种原因每秒最多记一次）：{_named(rep['skipped'], SKIP_NAMES)}",
         f"被拒 {rep['rejects']}；下单错误 {rep['order_errors'] or '—'}",
         f"提醒：{rep['alerts'] or '无'}",
     ]

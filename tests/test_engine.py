@@ -1,5 +1,6 @@
-"""The trading engine with a fake clock: entries, the 3.4 filters, resends, exits, closeAll,
-REST checks and the risk stops. No network: orders go to a recorder, pushes are made here."""
+"""The trading engine with a fake clock: entries and when they are sent again, the filters,
+exits (back at the fair price, the time limit, the stop), closeAll, REST checks and the risk
+stops. No network: orders go to a recorder, pushes are made here."""
 
 import itertools
 import unittest
@@ -10,12 +11,12 @@ from popdex_taker.chain.encode import BUY, SELL
 from popdex_taker.config import load_config
 from popdex_taker.feeds.models import AccountOrder, AccountPosition
 from popdex_taker.strategy.engine import Engine
-from popdex_taker.strategy.position import CLOSING_ALL, HOLDING
 from popdex_taker.strategy.signal import Book, Quote
 from popdex_taker.symbols import SymbolSpec
 
 BTC = SymbolSpec("BTCUSDT", 20000, "Trading", D("1"), D("0.0001"), D("0.0001"), D("10"), None, 20)
 T0 = 1_800_000_000_000_000  # µs
+FEE = D("0.00032")
 
 
 class Recorder:
@@ -46,6 +47,10 @@ class Recorder:
 
 
 class Harness:
+    """BTC on both exchanges at 88000 / 88010. After jump() Binance is at 88300 / 88310 and so are
+    the prices PopDEX normally has then: its ask of 88010 is a buy with the limit 88216 (10 bp
+    under the normal mid of 88305), and its bid is back where it belongs at 88300."""
+
     def __init__(self, **risk):
         self.cfg = load_config(None)
         self.cfg.strategy.symbols = ["BTCUSDT"]
@@ -67,14 +72,14 @@ class Harness:
         T = self.t // 1000 - lag_ms
         self.engine.on_quote("BTCUSDT", Quote(D(bid), D(ask), T, T, self.t))
 
-    def book(self, bid="88000", ask="88010", size="1", ts_ms=None, bids=None, asks=None):
+    def book(self, bid="88000", ask="88010", size="1", bids=None, asks=None):
         self.block += 1
         self.engine.on_book("BTCUSDT", Book(bids or [(D(bid), D(size))], asks or [(D(ask), D(size))], self.block,
-                                            ts_ms if ts_ms is not None else self.t // 1000, self.t))
+                                            self.t // 1000, self.t))
 
-    def warm(self, steps=200):
-        """Binance and PopDEX at the same prices for 50 s: both ratios are 1."""
-        self.book()
+    def warm(self, steps=200, **book):
+        """Binance and PopDEX at the same prices for 50 s: the ratio is 1."""
+        self.book(**book)
         for _ in range(steps):
             self.quote("88000", "88010")
             self.engine.tick()
@@ -85,6 +90,13 @@ class Harness:
         self.quote("88000", "88010")
         self.advance(50)
         self.quote(bid, ask)
+
+    def run(self, ms, bid="88300", ask="88310"):
+        """Time passes: Binance quotes and ticks every 50 ms."""
+        for _ in range(int(ms // 50)):
+            self.advance(50)
+            self.quote(bid, ask)
+            self.engine.tick()
 
     def sent(self, order, error_code=None):
         result = SendResult(tx_hash=None if error_code else "0xabc", accepted=error_code is None,
@@ -100,17 +112,25 @@ class Harness:
                "price": str(price), "qty": str(order.qty if order else filled), "filledQty": str(filled),
                "filledQuoteQty": str(filled * price), "avgDealPrice": str(price) if filled else None,
                "reduceOnly": order.reduce_only if order else True, "timeInForce": "IOC",
-               "feeDetail": [{"fee": str((filled * price * D("0.00032")).quantize(D("0.000001")))}]}
+               "feeDetail": [{"fee": str(filled * price * FEE)}]}
         self.engine.on_order_push(AccountOrder.from_push(row, self.block, None, self.t))
 
+    def done(self, order, status, filled="0", price=None):
+        self.sent(order)
+        self.push(order, status, filled, price)
+
     def filled_long(self):
-        """A buy entry that filled 0.0022 at 88010."""
+        """A buy entry that filled 0.0022 at 88010; the stale ask is gone."""
         self.warm()
         self.jump()
-        entry = self.rec.placed[-1]
-        self.sent(entry)
-        self.push(entry, "FullyFilled", entry.qty, "88010")
+        entry = self.last
+        self.done(entry, "FullyFilled", entry.qty, "88010")
+        self.book(bid="88000", ask="88400")
         return entry
+
+    @property
+    def last(self):
+        return self.rec.placed[-1]
 
     @property
     def st(self):
@@ -118,54 +138,100 @@ class Harness:
 
 
 class EntryTest(unittest.TestCase):
-    def test_entry_hold_exit_and_trade_row(self):
+    def test_in_and_out_with_its_log_rows(self):
         h = Harness()
         entry = h.filled_long()
         self.assertEqual((entry.side, entry.limit, entry.qty, entry.reduce_only, entry.purpose),
-                         (BUY, D("88211"), D("0.0022"), False, "entry"))
+                         (BUY, D("88216"), D("0.0022"), False, "entry"))
         self.assertTrue(entry.oid.startswith("e20000x") and len(entry.oid) <= 32)
-        sig = h.rec.of("signal")[-1]
-        self.assertEqual((sig["decision"], sig["side"], sig["limit"]), ("enter", "buy", D("88211")))
         self.assertEqual(h.st.position, D("0.0022"))
-        self.assertEqual(h.st.trade.state, HOLDING)
 
-        h.advance(1500)
-        h.engine.tick()
-        self.assertEqual(len(h.rec.placed), 1)  # still inside the 2 s hold
-        h.advance(600)
-        h.engine.tick()
-        exit_ = h.rec.placed[-1]
-        self.assertEqual((exit_.side, exit_.limit, exit_.qty, exit_.reduce_only, exit_.purpose),
-                         (SELL, D("87956"), D("0.0022"), True, "exit"))
-        h.sent(exit_)
-        h.push(exit_, "FullyFilled", "0.0022", "88000")
-        self.assertEqual(h.st.position, 0)
-        self.assertIsNone(h.st.trade)
+        h.run(1500)
+        h.book(bid="88301", ask="88311")  # PopDEX has caught up
+        exit_ = h.last
+        self.assertEqual((exit_.side, exit_.limit, exit_.qty, exit_.reduce_only, exit_.purpose, exit_.reason),
+                         (SELL, D("88300"), D("0.0022"), True, "exit", "fair"))
+        h.done(exit_, "FullyFilled", "0.0022", "88301")
+        self.assertEqual((h.st.position, h.st.round, h.st.open_orders), (0, None, {}))
+
         trade = h.rec.of("trade")[-1]
-        fees = (D("0.0022") * D("88010") * D("0.00032")).quantize(D("0.000001")) + \
-            (D("0.0022") * D("88000") * D("0.00032")).quantize(D("0.000001"))
-        self.assertEqual(trade["exit_reason"], "hold")
-        self.assertEqual(trade["pnl_usd"], D("0.0022") * D("-10") - fees)
-        self.assertEqual(trade["state"], "closed")
-        self.assertEqual(len(h.rec.of("order")), 2)
+        qty = D("0.0022")
+        self.assertEqual(trade["pnl_usd"], qty * D("291") - qty * (D("88010") + D("88301")) * FEE)
+        self.assertEqual((trade["side"], trade["hold_ms"], trade["exit_reason"], trade["exit_orders"]),
+                         ("long", 1500, "fair", 1))
+        rows = h.rec.of("order")
+        self.assertEqual([(r["purpose"], r["reason"], r["status"]) for r in rows],
+                         [("entry", None, "FullyFilled"), ("exit", "fair", "FullyFilled")])
+        seen = rows[0]["seen"]
+        self.assertEqual((seen["pd"]["ask"], seen["take_usd"]), (D("88010"), D("88010")))
+        self.assertEqual((round(seen["fair"]["bid"]), round(seen["fair"]["ask"])), (88300, 88310))
+        self.assertAlmostEqual(float(seen["edge_bp"]), 33.41, places=2)
 
     def test_a_short_entry(self):
         h = Harness()
         h.warm()
         h.jump("87700", "87710")
-        order = h.rec.placed[-1]
-        self.assertEqual((order.side, order.limit), (SELL, D("87798")))  # ceil(87710 × 1.001 = 87797.71)
+        self.assertEqual((h.last.side, h.last.limit), (SELL, D("87793")))  # ceil(87705 × 1.001 = 87792.705)
+        h.done(h.last, "FullyFilled", h.last.qty, "88000")
+        h.book(bid="87600", ask="87704")  # PopDEX has caught up: buy it back
+        self.assertEqual((h.last.side, h.last.limit, h.last.reason), (BUY, D("87710"), "fair"))
+
+    def test_a_wide_spread(self):
+        """In from the normal mid (88305), out at the normal bid (88159.5)."""
+        h = Harness()
+        h.warm(bid="87860", ask="88150")  # PopDEX's usual spread is 33 bp, around Binance's mid
+        h.jump()
+        self.assertEqual((h.last.side, h.last.limit), (BUY, D("88216")))  # 17.6 bp under the mid
+        h.done(h.last, "FullyFilled", h.last.qty, "88150")
+        h.book(bid="88159", ask="88411")
+        self.assertEqual(len(h.rec.placed), 1)
+        h.book(bid="88160", ask="88411")
+        self.assertEqual((h.last.side, h.last.limit, h.last.reason), (SELL, D("88160"), "fair"))
+
+    def test_sent_again_while_the_price_is_there(self):
+        h = Harness(max_pos_notional_usd=2000.0, max_gross_notional_usd=2000.0)
+        h.warm()
+        h.jump()
+        self.assertEqual(len(h.rec.placed), 1)
+        h.advance(10)
+        h.quote("88300", "88310")  # the same price, only the sizes changed
+        h.quote("88310", "88320")  # the limit moves by 10: under 2 bp (17.6)
+        self.assertEqual(len(h.rec.placed), 1)
+        h.quote("88330", "88340")
+        self.assertEqual((len(h.rec.placed), h.last.limit), (2, D("88246")))  # the first answer is not in yet
+        h.advance(50)
+        h.book()  # a newer block still shows the old ask
+        self.assertEqual(len(h.rec.placed), 3)
+        h.book(ask="88320")  # gone
+        self.assertEqual(len(h.rec.placed), 3)
+
+    def test_size_limits_count_open_orders(self):
+        h = Harness(order_notional_usd=200.0, max_pos_notional_usd=300.0)
+        h.warm()
+        h.jump()
+        first = h.last
+        self.assertEqual(first.qty, D("0.0022"))
+        h.advance(110)
+        h.book()
+        # the first order counts as filled: 300 − 0.0022 × 88216 = 105.9 USD left
+        self.assertEqual(h.last.qty, D("0.0012"))
+        h.advance(110)
+        h.book()
+        self.assertEqual(len(h.rec.placed), 2)  # nothing left
+        self.assertEqual(h.rec.of("signal")[-1]["decision"], "size")
+        h.done(first, "Cancelled")  # got nothing: its room is free again
+        h.advance(110)
+        h.book()
+        self.assertEqual(len(h.rec.placed), 3)
 
     def test_filters_say_why_they_skipped(self):
         cases = {
             "lag": lambda h: h.quote("88300", "88310", lag_ms=150),
-            "gap": lambda h: (h.advance(600), h.quote("88300", "88310")),
-            "small": lambda h: (h.book(size="0.001"), h.jump()),
+            "thin": lambda h: (h.book(size="0.0001"), h.jump()),  # 8.80 USDT: too small to sell again
             "crossed": lambda h: (h.book(bid="88020", ask="88010"), h.jump()),
             "warmup": lambda h: (setattr(h, "health", "warmup"), h.jump()),
             "stopping": lambda h: (setattr(h.engine, "stopping", True), h.jump()),
             "disabled": lambda h: (setattr(h.st, "disabled", "markout"), h.jump()),
-            "unclear": lambda h: (setattr(h.st, "unclear", "test"), h.jump()),
         }
         for reason, act in cases.items():
             with self.subTest(reason):
@@ -174,139 +240,200 @@ class EntryTest(unittest.TestCase):
                 act(h)
                 self.assertEqual(h.rec.placed, [])
                 self.assertEqual(h.rec.of("signal")[-1]["decision"], reason)
+                n = len(h.rec.of("signal"))
+                h.advance(100)
+                h.book(size="0.0001" if reason == "thin" else "1", bid="88020" if reason == "crossed" else "88000")
+                self.assertEqual(len(h.rec.of("signal")), n)  # at most one line a second
 
-    def test_only_new_signals(self):
+    def test_nothing_while_the_position_is_unclear(self):
         h = Harness()
         h.warm()
-        h.health = "warmup"
+        h.st.unclear = "test"
         h.jump()
-        h.health = None
-        h.advance(50)
-        h.quote("88300", "88310")  # it already held with the previous quote: not new
         self.assertEqual(h.rec.placed, [])
-        self.assertEqual(h.engine.counts["not_new"], 1)
-        h.cfg.strategy.require_new_signal = False
-        h.advance(50)
-        h.quote("88300", "88310")
-        self.assertEqual(len(h.rec.placed), 1)
 
-    def test_size_limits_count_open_orders(self):
-        h = Harness(order_notional_usd=200.0, max_pos_notional_usd=300.0)
+    def test_entries_per_minute(self):
+        h = Harness(max_entries_per_min=2)
         h.warm()
-        h.jump()
-        first = h.rec.placed[-1]
-        h.sent(first)
-        self.assertEqual(first.qty, D("0.0022"))
-        h.advance(150)
-        h.book(ts_ms=h.t // 1000)  # one block later the stale ask is still there: resend
-        resend = h.rec.placed[-1]
-        self.assertEqual(resend.purpose, "resend")
-        # the first order counts as filled: 300 − 0.0022 × 88211 = 105.9 USD left
-        self.assertEqual(resend.qty, D("0.0012"))
-        h.advance(150)
-        h.book(ts_ms=h.t // 1000)
-        self.assertEqual(len(h.rec.placed), 2)  # at most one resend
-        h.push(first, "Cancelled")
-        h.push(resend, "Cancelled")
-        self.assertIsNone(h.st.trade)
-        self.assertEqual(h.rec.of("trade")[-1]["state"], "missed")
-
-    def test_no_resend_from_a_book_of_the_same_block(self):
-        h = Harness()
-        h.warm()
-        h.jump()
-        h.sent(h.rec.placed[-1])
-        h.advance(150)
-        h.book(ts_ms=h.t // 1000 - 100)  # block time is only 50 ms after our send
-        self.assertEqual(len(h.rec.placed), 1)
-        h.push(h.rec.placed[-1], "Cancelled")
-        self.assertIsNotNone(h.st.trade)  # a resend may still come
-        h.advance(350)
-        h.engine.tick()
-        self.assertIsNone(h.st.trade)
-        self.assertEqual(h.rec.of("trade")[-1]["state"], "missed")
+        for _ in range(3):
+            h.jump()
+            h.advance(110)
+            h.book()
+            h.jump("88000", "88010")
+        self.assertEqual(len(h.rec.placed), 2)
+        self.assertEqual(h.rec.of("signal")[-1]["decision"], "entry_rate")
 
 
 class ExitTest(unittest.TestCase):
-    def test_caught_up(self):
+    def test_waits_until_popdex_is_back_where_it_belongs(self):
         h = Harness()
         h.filled_long()
-        h.advance(100)
-        h.quote("88300", "88310")
-        h.book(bid="88300", ask="88310")
-        exit_ = h.rec.placed[-1]
-        self.assertEqual((exit_.purpose, exit_.limit), ("exit", D("88255")))  # floor(88300 × 0.9995 = 88255.85)
-        self.assertEqual(h.st.trade.exit_reason, "caught_up")
+        h.run(1000)
+        h.book(bid="88299", ask="88309")
+        self.assertEqual(len(h.rec.placed), 1)  # one tick short
+        h.quote("88298", "88308")  # Binance comes down by 2
+        self.assertEqual((h.last.purpose, h.last.limit), ("exit", D("88298")))
 
-    def test_reverse_signal_exits_at_its_limit(self):
+    def test_one_exit_order_at_a_time_until_nothing_is_left(self):
         h = Harness()
         h.filled_long()
+        h.run(300)
+        h.book(bid="88301", ask="88311")
+        first = h.last
         h.advance(100)
-        h.quote("87700", "87710")  # PopDEX bid 88000 is now a sell signal
-        exit_ = h.rec.placed[-1]
-        self.assertEqual((exit_.side, exit_.limit, exit_.reduce_only), (SELL, D("87798"), True))
-        self.assertEqual(h.st.trade.exit_reason, "reverse")
+        h.book(bid="88302", ask="88312")
+        self.assertIs(h.last, first)  # its answer is not in yet
+        h.done(first, "PartiallyFilledCancelled", "0.0010", "88301")
+        self.assertEqual(h.st.position, D("0.0012"))
+        h.advance(60)
+        h.book(bid="88301", ask="88311")
+        self.assertIs(h.last, first)  # 160 ms after it: too soon
+        h.advance(50)
+        h.engine.tick()  # does not wait for a new price
+        second = h.last
+        self.assertEqual((second.qty, second.limit, second.reason), (D("0.0012"), D("88300"), "fair"))
+        h.done(second, "FullyFilled", "0.0012", "88301")
+        self.assertEqual(h.rec.of("trade")[-1]["exit_orders"], 2)
+
+    def test_out_at_the_market_when_the_time_is_up(self):
+        h = Harness()
+        h.filled_long()
+        h.run(9900)
+        self.assertEqual(len(h.rec.placed), 1)
+        h.run(100)
+        first = h.last
+        self.assertEqual((first.side, first.limit, first.qty, first.reduce_only, first.reason),
+                         (SELL, D("87956"), D("0.0022"), True, "time"))  # floor(88000 × 0.9995)
+        h.done(first, "Cancelled")
+        h.run(200)
+        second = h.last
+        self.assertIsNot(second, first)
+        h.done(second, "FullyFilled", "0.0022", "88000")
+        self.assertEqual(h.st.position, 0)
+        trade = h.rec.of("trade")[-1]
+        self.assertEqual((trade["exit_reason"], trade["exit_orders"]), ("time", 2))
+        self.assertLess(trade["pnl_usd"], 0)
+
+    def test_exits_that_never_fill_end_in_close_all(self):
+        h = Harness()
+        h.filled_long()
+        for _ in range(420):
+            h.run(50)
+            for order in list(h.st.open_orders.values()):
+                h.done(order, "Cancelled")
+            if h.rec.close_alls:
+                break
+        self.assertEqual(h.st.closing, "stuck")
+        self.assertAlmostEqual((h.t - h.st.round.opened_us) / 1e6, 20, delta=0.2)
+        tries = h.st.round.exit_orders
+        self.assertAlmostEqual(tries, 50, delta=3)  # one every 200 ms for the last 10 s
+        h.run(1000)
+        self.assertEqual(h.st.round.exit_orders, tries)  # waits for closeAll now
+
+    def test_no_new_entry_on_a_side_we_are_leaving(self):
+        h = Harness()
+        h.filled_long()
+        h.run(10_000)
+        self.assertEqual(h.last.reason, "time")
+        h.book(bid="87990", ask="88010")  # the old ask is back
+        self.assertEqual(h.last.reason, "time")
+        self.assertEqual(h.rec.of("signal")[-1]["decision"], "leaving")
+
+    def test_the_time_limit_needs_no_binance_price(self):
+        h = Harness()
+        h.filled_long()
+        h.advance(10_100)  # Binance is silent
+        h.engine.tick()
+        self.assertEqual((h.last.purpose, h.last.reason), ("exit", "time"))
+        self.assertIsNone(h.last.seen["fair"])
 
     def test_stop_loss(self):
         h = Harness()
         h.filled_long()
         h.advance(100)
-        h.book(bid="87650", ask="87660")
-        h.quote("87700", "87710")  # E_bid 87700: 35 bp under our 88010
-        self.assertEqual(h.st.trade.exit_reason, "stop")
-        self.assertEqual(h.rec.placed[-1].limit, D("87606"))  # floor(87650 × 0.9995 = 87606.175)
+        h.book(bid="87700", ask="88400")  # 35 bp under the 88010 we paid, but Binance has not moved
+        h.quote("87792", "87802")  # the normal bid is down 24.8 bp now
+        self.assertEqual(len(h.rec.placed), 1)
+        h.quote("87789", "87799")  # 25.1 bp
+        self.assertEqual((h.last.reason, h.last.limit), ("stop", D("87656")))  # floor(87700 × 0.9995 = 87656.15)
 
-    def test_failed_exits_then_close_all(self):
+    def test_stop_loss_without_a_binance_price(self):
+        h = Harness()
+        h.filled_long()
+        h.advance(1100)  # Binance is silent: PopDEX's own best price counts
+        h.book(bid="87792", ask="88400")
+        self.assertEqual(len(h.rec.placed), 1)
+        h.book(bid="87789", ask="88400")
+        self.assertEqual((h.last.reason, h.last.limit), ("stop", D("87745")))  # floor(87789 × 0.9995 = 87745.1)
+
+    def test_the_other_side_opens_while_we_leave(self):
+        h = Harness()
+        h.filled_long()
+        h.advance(300)
+        h.quote("87700", "87710")  # the bid of 88000 is now 34 bp too high
+        exit_, short = h.rec.placed[-2:]
+        self.assertEqual((exit_.purpose, exit_.side, exit_.limit, exit_.reduce_only), ("exit", SELL, D("87700"), True))
+        self.assertEqual((short.purpose, short.side, short.limit, short.reduce_only), ("entry", SELL, D("87793"), False))
+        h.done(short, "FullyFilled", "0.0022", "88000")  # lands first: it closes the long
+        self.assertEqual(h.rec.of("trade")[-1]["exit_reason"], "entry")
+        h.done(exit_, "Rejected")  # nothing left to reduce
+        self.assertEqual((h.st.position, h.engine.counts["rejects"]), (0, 0))
+
+    def test_a_fill_too_small_to_sell_goes_to_close_all(self):
+        h = Harness()
+        h.warm()
+        h.jump()
+        h.done(h.last, "PartiallyFilledCancelled", "0.0001", "88010")  # 8.80 USDT; the minimum is 10
+        h.book(bid="88301", ask="88311")
+        self.assertEqual((h.rec.close_alls, len(h.rec.placed)), (["BTCUSDT"], 1))
+        self.assertNotIn("close_all", h.rec.alerts)  # nothing is wrong
+        h.push(None, "FullyFilled", "0.0001", "88301", oid="", order_id="777", side="Sell")  # closeAll: no clientOid
+        self.assertEqual(h.st.position, 0)
+        self.assertEqual(h.rec.of("trade")[-1]["exit_reason"], "close_all")
+        self.assertNotIn("outside_order", h.rec.alerts)
+        h.engine.tick()
+        self.assertIsNone(h.st.closing)
+
+    def test_the_next_order_goes_as_soon_as_an_earlier_one_has_ended(self):
+        h = Harness()
+        h.warm()
+        h.jump()
+        first = h.last
+        for _ in range(2):  # two more blocks still show the old price
+            h.advance(110)
+            h.book()
+        self.assertEqual(len(h.rec.placed), 2)  # two orders of 200 fill the 400 a coin may have
+        self.assertEqual(h.rec.of("signal")[-1]["decision"], "size")
+        h.done(first, "Cancelled")
+        self.assertEqual((len(h.rec.placed), h.last.purpose), (3, "entry"))
+
+    def test_a_small_fill_waits_for_the_orders_still_on_their_way(self):
+        h = Harness()
+        h.warm()
+        h.jump()
+        first = h.last
+        h.advance(110)
+        h.book()  # the next block still shows the old price: sent again
+        second = h.last
+        self.assertIsNot(first, second)
+        h.done(first, "PartiallyFilledCancelled", "0.0001", "88010")  # 8.80 USDT
+        h.book(bid="88301", ask="88311")
+        self.assertEqual((h.rec.close_alls, len(h.rec.placed)), ([], 2))
+        h.done(second, "FullyFilled", "0.0022", "88010")
+        h.engine.tick()
+        self.assertEqual((h.rec.close_alls, h.last.purpose, h.last.reason, h.last.qty), ([], "exit", "fair", D("0.0023")))
+
+    def test_no_popdex_prices_then_close_all_then_stop(self):
         h = Harness()
         h.filled_long()
         h.advance(2100)
-        h.engine.tick()
-        for i in range(5):
-            exit_ = h.rec.placed[-1]
-            self.assertEqual(exit_.purpose, "exit")
-            h.sent(exit_)
-            h.push(exit_, "Cancelled")
-            self.assertEqual(h.st.trade.exit_failures, i + 1)
-            h.advance(100)
-            h.engine.tick()
-        self.assertEqual(h.rec.close_alls, ["BTCUSDT"])
-        self.assertEqual(h.st.trade.state, CLOSING_ALL)
-        self.assertIn("close_all", h.rec.alerts)
-        h.push(None, "FullyFilled", "0.0022", "87990", oid="", order_id="777", side="Sell")  # closeAll: no clientOid
-        self.assertEqual(h.st.position, 0)
-        trade = h.rec.of("trade")[-1]
-        self.assertEqual((trade["state"], trade["exit_reason"]), ("closed", "hold"))
-        self.assertIsNotNone(trade["pnl_usd"])
-        self.assertNotIn("outside_order", h.rec.alerts)
-
-    def test_a_rest_under_the_minimum_value_goes_to_close_all_after_one_try(self):
-        for refused in (True, False):
-            h = Harness()
-            h.warm()
-            h.jump()
-            entry = h.rec.placed[-1]
-            h.sent(entry)
-            h.push(entry, "PartiallyFilledCancelled", "0.0001", "88010")  # 8.80 USDT; the minimum is 10
-            h.advance(2100)
-            h.engine.tick()
-            exit_ = h.rec.placed[-1]
-            self.assertEqual((exit_.purpose, exit_.qty, exit_.reduce_only), ("exit", D("0.0001"), True))
-            if refused:
-                h.sent(exit_, error_code=13005)  # "Order value below minimum"
-                self.assertEqual((h.rec.close_alls, len(h.rec.placed)), (["BTCUSDT"], 2))
-                self.assertEqual(h.st.trade.state, CLOSING_ALL)
-                self.assertEqual(h.rec.stops, [])
-            else:
-                h.sent(exit_)
-                h.push(exit_, "FullyFilled", "0.0001", "88000")
-                self.assertEqual((h.st.position, h.rec.close_alls), (0, []))
-
-    def test_close_all_that_does_not_flatten_stops_the_program(self):
-        h = Harness()
-        h.filled_long()
         h.engine.on_popdex_down()
+        self.assertEqual(h.st.unclear, "popdex_down")
+        h.engine.on_reconcile({"BTCUSDT": D("0.0022")})
+        self.assertIsNone(h.st.unclear)
+        h.advance(10_100)
         h.engine.tick()
-        self.assertEqual(h.rec.close_alls, ["BTCUSDT"])  # no book to exit at
+        self.assertEqual(h.rec.close_alls, ["BTCUSDT"])
         h.advance(5100)
         h.engine.tick()
         self.assertEqual(h.rec.close_alls, ["BTCUSDT", "BTCUSDT"])
@@ -319,8 +446,7 @@ class ExitTest(unittest.TestCase):
         h.filled_long()
         h.engine.freeze()
         h.push(None, "FullyFilled", "0.0022", "88000", oid="", order_id="900", side="Sell")
-        trade = h.rec.of("trade")[-1]
-        self.assertEqual((trade["state"], trade["exit_reason"]), ("closed", "stop"))
+        self.assertEqual(h.rec.of("trade")[-1]["exit_reason"], "close_all")
         h.engine.finish()
         self.assertEqual(len(h.rec.of("trade")), 1)
 
@@ -330,7 +456,7 @@ class StateTest(unittest.TestCase):
         h = Harness()
         h.warm()
         h.jump()
-        h.sent(h.rec.placed[-1])
+        h.sent(h.last)
         h.advance(3100)
         h.engine.tick()
         self.assertEqual(h.st.unclear, "order_timeout")
@@ -338,10 +464,11 @@ class StateTest(unittest.TestCase):
         h.engine.on_reconcile({"BTCUSDT": D("0.0022")})  # it did fill
         self.assertIsNone(h.st.unclear)
         self.assertEqual(h.st.position, D("0.0022"))
-        self.assertEqual(h.st.trade.state, HOLDING)
-        h.engine.tick()
-        exit_ = h.rec.placed[-1]  # it filled when it was sent, more than 2 s ago
-        self.assertEqual((exit_.purpose, exit_.qty, exit_.reduce_only), ("exit", D("0.0022"), True))
+        h.book(bid="88000", ask="88400")
+        h.run(10_000)
+        self.assertEqual((h.last.purpose, h.last.qty, h.last.reason), ("exit", D("0.0022"), "time"))
+        h.done(h.last, "FullyFilled", "0.0022", "88000")
+        self.assertIsNone(h.rec.of("trade")[-1]["pnl_usd"])  # what it cost is not known
 
     def test_an_order_we_did_not_send(self):
         h = Harness()
@@ -354,7 +481,9 @@ class StateTest(unittest.TestCase):
         h.advance(2100)
         h.engine.on_reconcile({"BTCUSDT": D("0.01")})
         self.assertIsNone(h.st.unclear)
-        self.assertEqual(h.st.trade.note, "outside_order")  # adopted, so the exits close it
+        h.quote("88000", "88010")
+        h.book(bid="88006", ask="88016")
+        self.assertEqual((h.last.purpose, h.last.qty), ("exit", D("0.01")))  # the exits close it
 
     def test_rest_mismatch_needs_two_checks(self):
         h = Harness()
@@ -381,34 +510,38 @@ class StateTest(unittest.TestCase):
         h.warm()
         for _ in range(2):
             h.jump()
-            h.sent(h.rec.placed[-1], error_code=-32000)
+            h.sent(h.last, error_code=-32000)
             h.advance(400)
-            h.engine.tick()
+            h.book()
+            h.sent(h.last, error_code=-32000)
         self.assertEqual(h.rec.stops, [("too_many_rejects", False)])
-        self.assertEqual(h.engine.counts["rejects"], 2)
 
     def test_429_pauses_sending(self):
         h = Harness()
         h.warm()
         h.jump()
-        h.engine.on_send_error(h.rec.placed[-1].oid, RateLimited(5))
+        h.engine.on_send_error(h.last.oid, RateLimited(5))
         self.assertIn("rate_limited", h.rec.alerts)
         h.advance(400)
-        h.engine.tick()
-        h.jump()
+        h.book()
         self.assertEqual(len(h.rec.placed), 1)
         self.assertEqual(h.rec.of("signal")[-1]["decision"], "sends_paused")
 
     def test_used_up_quota_means_exits_only(self):
         h = Harness()
-        h.warm()
-        h.jump()
-        h.sent(h.rec.placed[-1], error_code=-32001)
+        h.filled_long()
+        h.advance(300)
+        h.book()
+        h.sent(h.last, error_code=-32001)
         self.assertIn("quota", h.rec.alerts)
-        h.advance(10_100)
-        h.engine.tick()
-        h.warm(steps=4)
-        h.jump()
+        h.run(1000)
+        n = len(h.rec.placed)
+        h.book(bid="88301", ask="88311")
+        self.assertEqual(len(h.rec.placed), n)  # writes wait 10 s
+        h.run(9100)
+        self.assertEqual(h.last.purpose, "exit")
+        h.done(h.last, "FullyFilled", "0.0022", "88301")
+        h.book()
         self.assertEqual(h.rec.of("signal")[-1]["decision"], "quota_low")
 
     def test_daily_loss_stops_and_halts(self):
@@ -425,23 +558,17 @@ class StateTest(unittest.TestCase):
         h.warm()
         for _ in range(2):
             h.jump()
-            entry = h.rec.placed[-1]
-            h.sent(entry)
-            h.push(entry, "FullyFilled", entry.qty, "88010")
-            for _ in range(9):  # 2.25 s: the hold exit goes out
-                h.advance(250)
-                h.quote("88000", "88010")
-                h.engine.tick()
-            exit_ = h.rec.placed[-1]
-            h.sent(exit_)
-            h.push(exit_, "FullyFilled", exit_.qty, "88000")
-            for _ in range(12):  # 3 s more: the 5 s result of this entry is in
-                h.advance(250)
-                h.quote("88000", "88010")
-                h.engine.tick()
+            h.done(h.last, "FullyFilled", h.last.qty, "88010")
+            h.book(bid="87990", ask="88400")
+            h.run(6000, "88000", "88010")  # Binance is back down: no profit, and the 5 s result is in
+            h.book(bid="88000", ask="88400")
+            h.done(h.last, "FullyFilled", h.last.qty, "88000")
+            h.book()
+            h.run(1000, "88000", "88010")
         marks = [r for r in h.rec.of("markout") if r["horizon_s"] == 5.0]
         self.assertEqual(len(marks), 2)
-        self.assertLess(marks[0]["bp"], 0)  # bid 88000 vs 88010 paid, minus 2 × 3.2 bp
+        self.assertAlmostEqual(float(marks[0]["bp"]), -8.67, places=2)  # bid 87990, paid 88010, 2 × 3.2 bp of fees
+        self.assertEqual(marks[0]["oid"], h.rec.placed[0].oid)
         self.assertEqual(h.st.disabled, "markout")
         self.assertIn("symbol_off", h.rec.alerts)
         h.jump()

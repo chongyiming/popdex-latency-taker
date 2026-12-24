@@ -8,13 +8,14 @@ from popdex_taker.chain.encode import BUY, SELL
 from popdex_taker.config import load_config
 from popdex_taker.risk import Risk
 from popdex_taker.strategy.fair import FairPrice, RatioWindow
-from popdex_taker.strategy.signal import BP, Book, Quote, exit_limit, find_signal
+from popdex_taker.strategy.signal import (BP, Book, Quote, Sent, fair_exit, find_signal, market_block, market_exit,
+                                          send_again)
 
 S = 1_000_000  # µs
 
 
-def book(bids, asks):
-    return Book([(D(p), D(q)) for p, q in bids], [(D(p), D(q)) for p, q in asks], 1, 0, 0)
+def book(bids, asks, block=1):
+    return Book([(D(p), D(q)) for p, q in bids], [(D(p), D(q)) for p, q in asks], block, 0, 0)
 
 
 class RatioWindowTest(unittest.TestCase):
@@ -55,11 +56,13 @@ class FairPriceTest(unittest.TestCase):
         for t_ms in range(0, 1100, 50):
             taken += fair.maybe_sample(t_ms * 1000, b, Quote(q.bid, q.ask, t_ms, t_ms, t_ms * 1000), S)
         self.assertEqual(taken, 5)  # 0, 250, 500, 750, 1000 ms
-        self.assertIsNotNone(fair.ratios(1_000_000))
-        f = fair.fair(Quote(D("200"), D("200"), 1000, 1000, 1_000_000), 1_000_000)
-        self.assertEqual(f.r_bid, D("1.002"))
-        self.assertEqual(f.e_bid, D("200.400"))
-        self.assertEqual(f.e_ask, D("200") * (D("100.4") / D("100.2")))
+        same = fair.fair(q, 1_000_000)
+        self.assertEqual((same.bid, same.ask), (D("100.2"), D("100.4")))  # exactly, not a last digit off
+        self.assertEqual(same.mid, D("100.3"))
+        self.assertEqual((same.out(BUY), same.out(SELL)), (same.bid, same.ask))  # a long is sold at the bid
+        up = fair.fair(Quote(D("200"), D("202"), 1000, 1000, 1_000_000), 1_000_000)  # Binance mid 100.1 -> 201
+        self.assertAlmostEqual(float(up.bid), 201 * 100.2 / 100.1, places=9)
+        self.assertAlmostEqual(float(up.ask), 201 * 100.4 / 100.1, places=9)
 
     def test_skips_crossed_books_and_old_quotes(self):
         fair = FairPrice(self.cfg)
@@ -69,39 +72,72 @@ class FairPriceTest(unittest.TestCase):
         old = Quote(D(100), D(101), 0, 0, 0)
         self.assertFalse(fair.maybe_sample(3 * S, good, old, S))  # 3 s old
         self.assertFalse(fair.maybe_sample(3 * S, None, old, S))
-        self.assertIsNone(fair.ratios(3 * S))
+        self.assertFalse(fair.ready(3 * S))
+        self.assertIsNone(fair.fair(old, 3 * S))
 
 
 class SignalTest(unittest.TestCase):
-    th = 10 * BP
+    margin = 10 * BP
 
     def test_buy_when_the_popdex_ask_is_stale(self):
         b = book([("88000", "1")], [("88010", "0.5"), ("88100", "1"), ("88300", "2")])
-        sig = find_signal(BUY, b, D("88300"), D("88310"), self.th, D(1))
-        self.assertEqual(sig.limit, D("88211"))  # floor(88300 × 0.999 = 88211.7)
-        self.assertEqual(sig.take_qty, D("1.5"))  # 88010 and 88100 are inside the limit, 88300 is not
-        self.assertEqual(sig.take_notional, D("44005") + D("88100"))
-        self.assertGreater(sig.edge_bp, 32)
-        self.assertIsNone(find_signal(SELL, b, D("88300"), D("88310"), self.th, D(1)))
+        sig = find_signal(BUY, b, D("88305"), self.margin, D(1))
+        self.assertEqual((sig.side, sig.limit), (BUY, D("88216")))  # floor(88305 × 0.999 = 88216.695)
+        self.assertEqual(sig.take_usd, D("44005") + D("88100"))  # 88300 is past the limit
+        self.assertAlmostEqual(float(sig.edge_bp), 33.41, places=2)
+        self.assertIsNone(find_signal(SELL, b, D("88305"), self.margin, D(1)))
 
     def test_sell_when_the_popdex_bid_is_stale(self):
-        b = book([("3000.0", "2"), ("2995.0", "1")], [("3000.5", "1")])
-        sig = find_signal(SELL, b, D("2990"), D("2990.5"), self.th, D("0.1"))
-        self.assertEqual(sig.limit, D("2993.5"))  # ceil(2990.5 × 1.001 = 2993.4905)
-        self.assertEqual(sig.take_qty, D("3"))
-        self.assertEqual(sig.side, SELL)
+        b = book([("3000.0", "2"), ("2995.0", "1"), ("2990", "1")], [("3000.5", "1")])
+        sig = find_signal(SELL, b, D("2990.25"), self.margin, D("0.1"))
+        self.assertEqual((sig.side, sig.limit), (SELL, D("2993.3")))  # ceil(2990.25 × 1.001 = 2993.24025)
+        self.assertEqual(sig.take_usd, D("6000") + D("2995"))
 
-    def test_no_signal_inside_the_threshold(self):
+    def test_no_signal_inside_the_margin(self):
         b = book([("88000", "1")], [("88010", "1")])
-        self.assertIsNone(find_signal(BUY, b, D("88090"), D("88100"), self.th, D(1)))  # 88010 > 88001.9
-        self.assertIsNotNone(find_signal(BUY, b, D("88100"), D("88110"), self.th, D(1)))  # 88010 <= 88011.9
-        self.assertIsNone(find_signal(BUY, book([("1", "1")], []), D("88100"), D("88110"), self.th, D(1)))
+        self.assertIsNone(find_signal(BUY, b, D("88098"), self.margin, D(1)))  # 88010 > 88009.902
+        self.assertIsNotNone(find_signal(BUY, b, D("88099"), self.margin, D(1)))  # 88010 <= 88010.901
+        self.assertIsNone(find_signal(BUY, book([("1", "1")], []), D("88100"), self.margin, D(1)))
 
-    def test_exit_limits(self):
-        b = book([("88000", "1")], [("88010", "1")])
-        self.assertEqual(exit_limit(True, b, 5 * BP, D(1)), D("87956"))  # floor(88000 × 0.9995)
-        self.assertEqual(exit_limit(False, b, 5 * BP, D(1)), D("88055"))  # ceil(88010 × 1.0005 = 88054.005)
-        self.assertIsNone(exit_limit(True, book([], [("1", "1")]), 5 * BP, D(1)))
+    def test_what_speaks_against_an_entry(self):
+        now, good = Quote(D(88300), D(88310), 1000, 1000, 1_050_000), book([("88000", "1")], [("88010", "1")])
+        late = Quote(D(88300), D(88310), 1000, 1000, 1_101_000)
+        sig = find_signal(BUY, good, D("88305"), self.margin, D(1))
+        self.assertIsNone(market_block(now, good, sig, 100, D(10)))
+        self.assertEqual(market_block(late, good, sig, 100, D(10)), "lag")  # Binance's message took 101 ms
+        self.assertEqual(market_block(now, book([("88020", "1")], [("88010", "1")]), sig, 100, D(10)), "crossed")
+        small = find_signal(BUY, book([("88000", "1")], [("88010", "0.0001")]), D("88305"), self.margin, D(1))
+        self.assertEqual(market_block(now, good, small, 100, D(10)), "thin")  # 8.80 USDT
+
+    def test_out_once_the_price_is_back(self):
+        b = book([("88005", "1"), ("88000", "1")], [("88015", "1")])
+        sig = fair_exit(SELL, b, D("88005.4"), D(1))  # to the nearest tick: 88005
+        self.assertEqual((sig.side, sig.limit, sig.take_usd), (SELL, D("88005"), D("88005")))
+        self.assertIsNone(fair_exit(SELL, b, D("88005.6"), D(1)))  # one tick short
+        self.assertEqual(fair_exit(BUY, b, D("88014.6"), D(1)).limit, D("88015"))
+        self.assertIsNone(fair_exit(BUY, b, D("88014.4"), D(1)))
+        self.assertIsNone(fair_exit(SELL, book([], [("1", "1")]), D(1), D(1)))
+
+    def test_out_at_the_market(self):
+        b = book([("88000", "1"), ("87950", "1")], [("88010", "1")])
+        sig = market_exit(SELL, b, 5 * BP, D(1))
+        self.assertEqual((sig.limit, sig.take_usd, sig.edge_bp), (D("87956"), D("88000"), None))  # floor(88000 × 0.9995)
+        self.assertEqual(market_exit(BUY, b, 5 * BP, D(1)).limit, D("88055"))  # ceil(88010 × 1.0005 = 88054.005)
+        self.assertIsNone(market_exit(SELL, book([], [("1", "1")]), 5 * BP, D(1)))
+
+    def test_when_an_entry_is_sent_again(self):
+        b = book([("88000", "1")], [("88010", "1")], block=7)
+        sig = find_signal(BUY, b, D("88305"), self.margin, D(1))  # limit 88216
+        step = 2 * BP  # 17.6
+        self.assertTrue(send_again(None, sig, b, step))
+        self.assertFalse(send_again(Sent(D("88216"), 7), sig, b, step))
+        self.assertTrue(send_again(Sent(D("88216"), 6), sig, b, step))  # a newer block still shows the price
+        self.assertTrue(send_again(Sent(D("88198"), 7), sig, b, step))  # the limit has moved up by 18
+        self.assertFalse(send_again(Sent(D("88199"), 7), sig, b, step))
+        self.assertFalse(send_again(Sent(D("88300"), 7), sig, b, step))  # moved back: the last order covers it
+        down = find_signal(SELL, b, D("87700"), self.margin, D(1))  # limit 87788
+        self.assertTrue(send_again(Sent(D("87806"), 7), down, b, step))
+        self.assertFalse(send_again(Sent(D("87700"), 7), down, b, step))
 
 
 class RiskTest(unittest.TestCase):
@@ -121,10 +157,10 @@ class RiskTest(unittest.TestCase):
             self.assertFalse(self.risk.note_reject(i * S))
         self.assertTrue(self.risk.note_reject(10 * S))  # the 11th within 60 s
         self.assertFalse(Risk(self.cfg).note_reject(0))
-        for i in range(30):
-            self.risk.note_entry(i * S)
+        for i in range(120):
+            self.risk.note_entry(i * S // 4)
         self.assertEqual(self.risk.entry_block(31 * S), "entry_rate")
-        self.assertIsNone(self.risk.entry_block(61 * S))  # the first ones are a minute old
+        self.assertIsNone(self.risk.entry_block(60 * S))  # the first one is a minute old
         self.risk.note_limits(Limits(write_quota=1999))
         self.assertEqual(self.risk.entry_block(100 * S), "quota_low")
         self.risk.note_limits(Limits(write_quota=5000, weight_used=950))

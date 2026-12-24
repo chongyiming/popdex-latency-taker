@@ -1,4 +1,4 @@
-"""Market snapshots and the entry signal (PROMPT.md 3.3 and 3.5).
+"""Market snapshots, and the price rules for our orders (docs/RULES.md).
 
 Prices stay Decimal from the exchange's strings to the order: no floats (PROMPT rule 2.1).
 """
@@ -7,14 +7,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import TYPE_CHECKING
 
 from ..chain.encode import BUY, SELL
 from ..feeds.models import BinanceQuote, PopdexBook
-from ..symbols import ceil_to_step, floor_to_step
-
-if TYPE_CHECKING:
-    from .fair import Fair
+from ..symbols import ceil_to_step, floor_to_step, nearest_step
 
 BP = Decimal("0.0001")
 ONE = Decimal(1)
@@ -34,6 +30,10 @@ class Quote:
     @classmethod
     def from_binance(cls, q: BinanceQuote) -> Quote:
         return cls(Decimal(q.bid), Decimal(q.ask), q.T, q.E, q.recv_us)
+
+    @property
+    def mid(self) -> Decimal:
+        return (self.bid + self.ask) / 2
 
     @property
     def lag_ms(self) -> float:
@@ -75,92 +75,84 @@ class Book:
 
 @dataclass(slots=True)
 class Signal:
-    side: int  # SELL: PopDEX bid is too high; BUY: PopDEX ask is too low
+    side: int  # BUY: the PopDEX ask is cheap enough; SELL: the PopDEX bid is dear enough
     limit: Decimal  # the worst price we accept, on the tick grid
-    take_qty: Decimal  # book size at our limit or better
-    take_notional: Decimal  # the same in USD
-    edge_bp: Decimal  # how far the PopDEX price is past the fair price
+    take_usd: Decimal  # book size at our limit or better, in USD
+    edge_bp: Decimal | None  # entries: how much better than ref the best PopDEX price is
 
 
-def find_signal(side: int, book: Book, e_bid: Decimal, e_ask: Decimal, th: Decimal, tick: Decimal) -> Signal | None:
-    """Sell when PopDEX bid >= E_ask × (1 + th); buy when PopDEX ask <= E_bid × (1 − th).
+def _take_usd(side: int, book: Book, limit: Decimal) -> Decimal:
+    """What the book offers at the limit or better."""
+    if side == BUY:
+        return sum((p * s for p, s in book.asks if p <= limit), ZERO)
+    return sum((p * s for p, s in book.bids if p >= limit), ZERO)
 
-    The limit is that trigger price rounded away from the market (sell up, buy down), so
-    every stale level inside the threshold can be taken. Book prices sit on the tick grid,
-    so a best price past the trigger is also past the rounded limit."""
-    if side == SELL:
-        trigger = e_ask * (ONE + th)
-        best = book.best_bid
-        if best is None or best < trigger:
-            return None
-        limit = ceil_to_step(trigger, tick)
-        levels = [(p, s) for p, s in book.bids if p >= limit]
-        edge = (best / e_ask - ONE) / BP
-    else:
-        trigger = e_bid * (ONE - th)
-        best = book.best_ask
+
+def find_signal(side: int, book: Book, ref: Decimal, margin: Decimal, tick: Decimal) -> Signal | None:
+    """Enter: buy when the PopDEX ask <= ref × (1 − margin); sell when the bid >= ref × (1 + margin).
+
+    ref is PopDEX's normal mid price (Fair.mid). The limit is the price of that condition
+    rounded away from the market (buy down, sell up). Book prices sit on the tick grid, so a
+    best price that meets the condition is also inside the rounded limit."""
+    if side == BUY:
+        trigger, best = ref * (ONE - margin), book.best_ask
         if best is None or best > trigger:
             return None
-        limit = floor_to_step(trigger, tick)
-        levels = [(p, s) for p, s in book.asks if p <= limit]
-        edge = (ONE - best / e_bid) / BP
-    qty = sum((s for _, s in levels), ZERO)
-    notional = sum((p * s for p, s in levels), ZERO)
-    return Signal(side, limit, qty, notional, edge)
+        limit, edge = floor_to_step(trigger, tick), ONE - best / ref
+    else:
+        trigger, best = ref * (ONE + margin), book.best_bid
+        if best is None or best < trigger:
+            return None
+        limit, edge = ceil_to_step(trigger, tick), best / ref - ONE
+    return Signal(side, limit, _take_usd(side, book, limit), edge / BP)
 
 
-def held_before(side: int, book: Book, prev: Quote | None, fair: Fair, th: Decimal, tick: Decimal) -> bool:
-    """PROMPT 3.4 #2: the signal also held with the previous Binance quote (same ratios),
-    so this update did not create it."""
-    return prev is not None and find_signal(
-        side, book, prev.bid * fair.r_bid, prev.ask * fair.r_ask, th, tick) is not None
-
-
-def market_block(quote: Quote, prev: Quote | None, book: Book, sig: Signal, max_lag_ms: float,
-                 max_gap_ms: float, min_stale: Decimal) -> str | None:
-    """PROMPT 3.4 filters on the market data: Binance lag, gap since the previous Binance
-    quote, crossed PopDEX book, too little size at the stale price. None when all pass."""
+def market_block(quote: Quote, book: Book, sig: Signal, max_lag_ms: float, min_usd: Decimal) -> str | None:
+    """Why the prices themselves speak against this entry, or None."""
     if quote.lag_ms > max_lag_ms:
-        return "lag"
-    if prev is None or quote.T - prev.T > max_gap_ms:
-        return "gap"
+        return "lag"  # Binance's message came late: the price may be an old one
     if book.crossed:
         return "crossed"
-    if sig.take_notional < min_stale:
-        return "small"
+    if sig.take_usd < min_usd:
+        return "thin"  # we could not close what we would get with a normal order
     return None
 
 
-def exit_limit(long: bool, book: Book, slip: Decimal, tick: Decimal) -> Decimal | None:
-    """Reduce-only exit price (PROMPT 3.7): a long sells at PopDEX bid × (1 − slip) rounded
-    down, a short buys at PopDEX ask × (1 + slip) rounded up. None when that side is empty."""
-    if long:
-        return None if book.best_bid is None else floor_to_step(book.best_bid * (ONE - slip), tick)
-    return None if book.best_ask is None else ceil_to_step(book.best_ask * (ONE + slip), tick)
+def fair_exit(side: int, book: Book, ref: Decimal, tick: Decimal) -> Signal | None:
+    """Leave once the best price is back at ref (Fair.out). To the nearest tick: the usual price
+    moves with Binance's and seldom sits on the tick grid itself."""
+    best = book.best_ask if side == BUY else book.best_bid
+    limit = nearest_step(ref, tick)
+    if best is None or (best > limit if side == BUY else best < limit):
+        return None
+    return Signal(side, limit, _take_usd(side, book, limit), None)
 
 
-def exit_decision(long: bool, book: Book, fair: Fair | None, th: Decimal, tick: Decimal, slip: Decimal,
-                  stop_frac: Decimal, entry_avg: Decimal | None, held_ms: float, hold_ms: float,
-                  hold_max_ms: float) -> tuple[str | None, Decimal | None]:
-    """PROMPT 3.7 in order: reverse signal (at that signal's price), caught up, stop loss,
-    longest hold, normal hold. Returns (reason, limit), or (None, None) to keep holding.
-    Without a fair price only the clock exits work."""
-    if fair is not None:
-        rev = find_signal(SELL if long else BUY, book, fair.e_bid, fair.e_ask, th, tick)
-        if rev is not None:
-            return "reverse", rev.limit
-    limit = exit_limit(long, book, slip, tick)
-    if fair is not None:
-        if long and book.best_bid is not None and book.best_bid >= fair.e_bid:
-            return "caught_up", limit
-        if not long and book.best_ask is not None and book.best_ask <= fair.e_ask:
-            return "caught_up", limit
-        if entry_avg:
-            loss = (entry_avg - fair.e_bid) / entry_avg if long else (fair.e_ask - entry_avg) / entry_avg
-            if loss >= stop_frac:
-                return "stop", limit
-    if held_ms >= hold_max_ms:
-        return "max_hold", limit
-    if held_ms >= hold_ms:
-        return "hold", limit
-    return None, None
+def market_exit(side: int, book: Book, slip: Decimal, tick: Decimal) -> Signal | None:
+    """Leave at the best price there is, at most `slip` worse (rounded to the worse side)."""
+    best = book.best_ask if side == BUY else book.best_bid
+    if best is None:
+        return None
+    limit = ceil_to_step(best * (ONE + slip), tick) if side == BUY else floor_to_step(best * (ONE - slip), tick)
+    return Signal(side, limit, _take_usd(side, book, limit), None)
+
+
+@dataclass(slots=True)
+class Sent:
+    """The last entry order on one side."""
+
+    limit: Decimal
+    block: int | None  # the newest PopDEX block we had seen when sending
+
+
+def send_again(last: Sent | None, sig: Signal, book: Book, step: Decimal) -> bool:
+    """A newer block still shows the price, or the limit has moved at least `step` further
+    with the market since the last order."""
+    if last is None or book.block != last.block:
+        return True
+    further = sig.limit - last.limit if sig.side == BUY else last.limit - sig.limit
+    return further >= last.limit * step
+
+
+__all__ = ["BP", "BUY", "SELL", "ONE", "ZERO", "Book", "Quote", "Sent", "Signal", "fair_exit", "find_signal",
+           "market_block", "market_exit", "send_again"]

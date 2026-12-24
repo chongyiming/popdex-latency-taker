@@ -4,8 +4,9 @@ Read-only (no keys, no transactions):
     python3 -m popdex_taker record   [--duration S] [--data-dir DIR] [--symbols A,B]
     python3 -m popdex_taker probe    [--duration S] [--rpc-hz N] [--symbols A,B] [--no-http]
     python3 -m popdex_taker summary  [--data-dir DIR] [--date YYYY-MM-DD]
-    python3 -m popdex_taker backtest [--data-dir DIR] [--date YYYY-MM-DD] [--blocks 1,2,3] [--thresholds 10,15,20]
+    python3 -m popdex_taker backtest [--data-dir DIR] [--date YYYY-MM-DD] [--blocks 1,2,3] [--margins 6,10,15]
     python3 -m popdex_taker symbols  [--all]
+    python3 -m popdex_taker --config FILE new-config                an old config file -> the current format
 
 On the server, with the agent key (see docs/LIVE.md):
     python3 -m popdex_taker agent new | show | status | revoke-self
@@ -116,13 +117,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--symbols", help="comma-separated PopDEX symbols (default: strategy.symbols)")
     p.add_argument("--blocks", type=_numbers(int), default=[1, 2, 3],
                    help="the order lands this many blocks after the newest one seen (default 1,2,3)")
-    p.add_argument("--thresholds", type=_numbers(float), default=[10.0, 15.0, 20.0],
-                   help="signal thresholds in bp (default 10,15,20)")
+    p.add_argument("--margins", type=_numbers(float), default=[6.0, 10.0, 15.0],
+                   help="entry margins in bp (default 6,10,15)")
     p.add_argument("--notional", type=float, help="USDT per order (default: risk.order_notional_usd)")
     p.add_argument("--out", help="also save the JSON report here")
 
     p = sub.add_parser("symbols", help="print PopDEX symbol rules (tick size, lot size, minimums)")
     p.add_argument("--all", action="store_true", help="every futures symbol, not only record.symbols")
+
+    sub.add_parser("new-config", help="bring a config file of the old rule to the current format, with your own values")
 
     p = sub.add_parser("agent", help="the agent key on this server: new, show, status, revoke-self")
     p.add_argument("action", choices=["new", "show", "status", "revoke-self"])
@@ -178,6 +181,10 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     _setup_logging(args.verbose)
     path = Path(args.config) if args.config else default_config_path()
+    if args.command == "new-config":
+        from .tools.new_config import run_new_config
+
+        return run_new_config(path)
     try:
         cfg = load_config(path)
     except (ConfigError, OSError) as exc:
@@ -255,7 +262,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             report = run_backtest(cfg, args.data_dir or cfg.record.data_dir, date=args.date,
                                   symbols=_symbols(args.symbols), blocks=args.blocks,
-                                  thresholds=args.thresholds, notional=args.notional)
+                                  margins=args.margins, notional=args.notional)
         except (FileNotFoundError, ValueError) as exc:
             print(f"❌ {exc}", file=sys.stderr)
             return 2

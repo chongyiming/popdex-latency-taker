@@ -1,7 +1,7 @@
 """landing: where does a transaction sent at a signal land? On the mainnet, without trading.
 
-At every would-be entry (the live strategy's signal and its market-data filters) a noop is
-sent instead of the order (no order, no position, no fee) and its receipt is read:
+At a would-be entry (the live strategy's signal and its market-data filters) a noop is sent
+instead of the order (no order, no position, no fee) and its receipt is read:
 
   block  the block after the send it went into: 1 = the first block made after sending
   k      its block − the newest block we had seen when sending, counting the blocks made
@@ -14,8 +14,9 @@ A noop is the lightest transaction there is: if noops land late, orders will not
 sooner. One noop right at the start checks the agent and the account (it does not count).
 Only noops are sent: one per symbol a second at most (BUSY_S), MAX_PER_MIN a minute and
 --max-sends in all. It stops on HTTP 429 or 403, on a rejected noop, and when the IP weight
-passes WEIGHT_STOP. One row per new signal goes to logs/landing_<network>_YYYY-MM-DD.jsonl;
-the summary is printed at the end, and by --report.
+passes WEIGHT_STOP. The rows go to logs/landing_<network>_YYYY-MM-DD.jsonl: one per noop, and
+at most one a second for the same reason not to send one. The summary is printed at the end,
+and by --report.
 """
 
 from __future__ import annotations
@@ -43,8 +44,8 @@ from ..feeds.popdex import PopdexPublicFeed
 from ..journal import Journal, read_journal, utc_day
 from ..loop_lag import LoopLag
 from ..strategy.engine import TICK_MS
-from ..strategy.fair import Fair, FairPrice
-from ..strategy.signal import BP, Book, Quote, find_signal, held_before, market_block
+from ..strategy.market import Market
+from ..strategy.signal import BP, Book, Quote, find_signal, market_block
 from ..symbols import SymbolSpec, fetch_symbols
 from ..util import mono_ns, now_us
 from .report import BLOCK_MS_FALLBACK, block_interval_ms, counts, histogram, landing, spread, spread_text
@@ -52,7 +53,8 @@ from .trading import ToolError, agent_info_sync, agent_problem, confirm, load_ag
 
 log = logging.getLogger("landing")
 
-BUSY_S = 1.0  # after a noop, that symbol's signals wait this long (live is busy with the trade)
+BUSY_S = 1.0  # after a noop, that symbol's signals wait this long
+SKIP_LOG_S = 1.0  # at most one row in this time for the same reason not to send
 MAX_PER_MIN = 20  # noops a minute, all symbols together
 MAX_SENDS = 500
 RECEIPT_FIRST_S = 0.3
@@ -81,7 +83,7 @@ def landing_preflight(cfg: Config, symbols: list[str], yes: bool, max_sends: int
     s = cfg.strategy
     print(f"\n落块测试（{cfg.account.network.upper()}）：账户 {account}（代理 {key.address}，到期 "
           f"{ms_text(info.get('expiresAt'))}）")
-    print(f"  品种 {', '.join(symbols)}；门槛 {s.threshold_bp:g} bp；出信号时发一笔空交易"
+    print(f"  品种 {', '.join(symbols)}；门槛 {s.entry_margin_bp:g} bp；出信号时发一笔空交易"
           "（noop：不下单、不动仓位、不收手续费），不下任何订单")
     print(f"  开头先发 1 笔检查账户；之后每个品种每秒最多 1 笔，每分钟最多 {MAX_PER_MIN} 笔，一共最多 {max_sends} 笔")
     if not yes and not ask("输入 yes 开始："):
@@ -152,7 +154,7 @@ def format_summary(rep: dict, network: str, day: str) -> str:
                (f"；回执不是成功 {rep['failed_receipts']} 笔" if rep["failed_receipts"] else "")
     lines = [
         f"== 落块测试 {day}（UTC，{network}）==",
-        f"新信号 {rep['signals']}：发空交易 {rep['sent']}；没发的原因 {skipped or '—'}",
+        f"信号 {rep['signals']}：发空交易 {rep['sent']}；没发的原因 {skipped or '—'}",
         f"空交易：被接受 {rep['accepted']}，算出落块 {rep['landed']}{problems}",
         f"发出后第几块（1 = 发出后的第一个块）：{rep['nth'] or '—'}",
         f"k（落块 − 发出时见到的最新块，就是回测里的 k）：{rep['k'] or '—'}（{interval}{rough}）",
@@ -189,13 +191,9 @@ class LandingProbe:
         self.max_sends = max_sends
         self.ws_options = ws_options or {}
         self.out = out or (lambda text: print(text, flush=True))
-        s = cfg.strategy
-        self.fair = {sym: FairPrice(s) for sym in specs}
-        self.th = {sym: Decimal(str(s.threshold_for(sym))) * BP for sym in specs}
-        self.min_stale = Decimal(str(s.min_stale_notional_usd))
-        self.max_quote_age_us = int(s.feed_silence_ms * 1000)
-        self.quotes: dict[str, Quote] = {}
-        self.books: dict[str, Book] = {}
+        self.market = Market(cfg.strategy, specs)
+        self.margin = {sym: Decimal(str(cfg.strategy.entry_margin_for(sym))) * BP for sym in specs}
+        self.skip_logged: dict[tuple, int] = {}  # (symbol, side, reason) -> mono ns of its last row
         self.head: Book | None = None  # the book of the newest block seen, on any symbol
         self.block_ts: dict[int, int] = {}  # block -> when it was made (ms), from the books
         self.busy_until: dict[str, int] = {}  # symbol -> mono ns
@@ -279,30 +277,29 @@ class LandingProbe:
         symbol = self.bn.to_popdex.get(q.symbol)
         if symbol is None:
             return
-        quote = Quote.from_binance(q)
-        prev = self.quotes.get(symbol)
-        self.quotes[symbol] = quote
-        book = self.books.get(symbol)
-        if book is None:
-            return
-        fair = self.fair[symbol].fair(quote, now_us())
-        if fair is not None:
-            self._look(symbol, book, quote, prev, fair)
+        quote, last = Quote.from_binance(q), self.market.quotes.get(symbol)
+        self.market.quotes[symbol] = quote
+        if last is None or quote.bid != last.bid or quote.ask != last.ask:
+            self._look(symbol)
 
-    def _look(self, symbol: str, book: Book, quote: Quote, prev: Quote | None, fair: Fair) -> None:
-        """engine._look_for_entry without positions and risk limits: a new signal that passes
-        the market-data filters gets a noop."""
-        s, th, tick = self.cfg.strategy, self.th[symbol], self.specs[symbol].tick_size
+    def _look(self, symbol: str) -> None:
+        """engine.look without positions and risk limits: a signal that passes the market-data
+        filters gets a noop."""
+        book, quote = self.market.books.get(symbol), self.market.quotes.get(symbol)
+        fair = self.market.fair(symbol, now_us())
+        if book is None or fair is None:
+            return
+        spec = self.specs[symbol]
         for side in (SELL, BUY):
-            sig = find_signal(side, book, fair.e_bid, fair.e_ask, th, tick)
+            sig = find_signal(side, book, fair.mid, self.margin[symbol], spec.tick_size)
             if sig is None:
                 continue
-            if s.require_new_signal and held_before(side, book, prev, fair, th, tick):
-                return  # the previous quote had it too: not a new signal (3.4 #2)
-            why = (market_block(quote, prev, book, sig, s.max_feed_lag_ms, s.max_bn_gap_ms, self.min_stale)
+            why = (market_block(quote, book, sig, self.cfg.strategy.max_feed_lag_ms, spec.min_notional)
                    or self._not_now(symbol))
+            if why == "busy" or (why is not None and self._just_logged(symbol, side, why)):
+                return
             row = {"type": "landing", "symbol": symbol, "side": "sell" if side == SELL else "buy",
-                   "edge_bp": sig.edge_bp, "take_notional": sig.take_notional, "decision": why or "sent",
+                   "edge_bp": sig.edge_bp, "take_usd": sig.take_usd, "decision": why or "sent",
                    "bn": {"T": quote.T, "E": quote.E, "recv_us": quote.recv_us},
                    "pd": {"block": book.block, "ts": book.engine_ts, "recv_us": book.recv_us},
                    "head": self._head_point() or {"block": book.block, "ts": book.engine_ts, "recv_us": book.recv_us},
@@ -314,6 +311,13 @@ class LandingProbe:
                 self.write(row)
             return
 
+    def _just_logged(self, symbol: str, side: int, why: str) -> bool:
+        key, now = (symbol, side, why), mono_ns()
+        if now - self.skip_logged.get(key, -10**18) < SKIP_LOG_S * 1e9:
+            return True
+        self.skip_logged[key] = now
+        return False
+
     def _count_send(self, symbol: str) -> None:
         now = mono_ns()
         self.busy_until[symbol] = now + int(BUSY_S * 1e9)
@@ -324,15 +328,15 @@ class LandingProbe:
         if b.topic != "books5" or b.symbol not in self.specs:
             return
         book = Book.from_popdex(b)
-        self.books[b.symbol] = book
-        if book.block is None:
-            return
-        if book.engine_ts is not None:
-            self.block_ts[book.block] = book.engine_ts
-            if len(self.block_ts) > KEEP_BLOCKS:
-                self.block_ts.pop(next(iter(self.block_ts)))
-        if self.head is None or book.block > self.head.block:
-            self.head = book
+        self.market.books[b.symbol] = book
+        if book.block is not None:
+            if book.engine_ts is not None:
+                self.block_ts[book.block] = book.engine_ts
+                if len(self.block_ts) > KEEP_BLOCKS:
+                    self.block_ts.pop(next(iter(self.block_ts)))
+            if self.head is None or book.block > self.head.block:
+                self.head = book
+        self._look(b.symbol)
 
     def _on_feed_event(self, feed: str, event: str, fields: dict) -> None:
         self.journal.write({"type": "feed", "feed": feed, "event": event, **fields})
@@ -416,12 +420,10 @@ class LandingProbe:
     # ---- background loops ----
 
     async def _tick_loop(self) -> None:
-        """The fair price's samples, every 50 ms as live."""
+        """The fair prices' samples, every 50 ms as live."""
         while not self.feeds_stop.is_set():
             await asyncio.sleep(TICK_MS / 1000)
-            now = now_us()
-            for sym, fair in self.fair.items():
-                fair.maybe_sample(now, self.books.get(sym), self.quotes.get(sym), self.max_quote_age_us)
+            self.market.sample(now_us())
 
     async def _status_loop(self) -> None:
         while not self.feeds_stop.is_set():
@@ -433,7 +435,7 @@ class LandingProbe:
             lag = self.lag.take_period()
             self.write({"type": "status", "sent": self.sent, "head": self._head_point(), "loop_lag": lag})
             rep = summarize(self.rows)
-            log.info("状态：行情 %s；新信号 %d，发空交易 %d，算出落块 %d；第几块 %s；k %s；程序卡顿 ≥10 ms %d 次（最长 %s ms）",
+            log.info("状态：行情 %s；信号 %d，发空交易 %d，算出落块 %d；第几块 %s；k %s；程序卡顿 ≥10 ms %d 次（最长 %s ms）",
                      self.health() or "正常", rep["signals"], rep["sent"], rep["landed"], rep["nth"] or "—",
                      rep["k"] or "—", lag["over_10ms"], lag["max_ms"])
 

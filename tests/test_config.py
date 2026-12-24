@@ -19,10 +19,9 @@ class ConfigTest(unittest.TestCase):
         cfg = load_config(ROOT / "config" / "example.yaml")
         self.assertEqual(cfg.endpoints.binance_ws, "wss://fstream.binance.com/public/stream")
         self.assertEqual(cfg.endpoints.popdex_chain_id, 2184)
-        self.assertEqual(cfg.strategy.symbols, ["BTCUSDT", "ETHUSDT"])
-        self.assertEqual(cfg.strategy.threshold_bp, 10.0)
-        self.assertEqual(cfg.strategy.ratio_min_samples, 120)
-        self.assertEqual(cfg.exits.exit_mode, "taker")
+        self.assertEqual(cfg.strategy.symbols[:2], ["BTCUSDT", "ETHUSDT"])
+        self.assertEqual((cfg.strategy.entry_margin_bp, cfg.strategy.ratio_window_s), (10.0, 60.0))
+        self.assertEqual((cfg.exits.hold_max_ms, cfg.exits.stop_bp), (10_000, 25.0))
         self.assertFalse(cfg.live.enabled)
         # limits default to 2x and 3x the order size
         self.assertEqual(cfg.risk.pos_limit_usd, 400.0)
@@ -36,17 +35,21 @@ class ConfigTest(unittest.TestCase):
 
     def test_unknown_key_is_rejected(self):
         with self.assertRaisesRegex(ConfigError, "unknown key"):
-            load_config(write_yaml("strategy:\n  treshold_bp: 12\n"))
+            load_config(write_yaml("strategy:\n  entry_marign_bp: 12\n"))
 
     def test_wrong_type_is_rejected(self):
-        with self.assertRaisesRegex(ConfigError, "strategy.threshold_bp"):
-            load_config(write_yaml("strategy:\n  threshold_bp: ten\n"))
+        with self.assertRaisesRegex(ConfigError, "strategy.entry_margin_bp"):
+            load_config(write_yaml("strategy:\n  entry_margin_bp: ten\n"))
         with self.assertRaisesRegex(ConfigError, "live.enabled"):
             load_config(write_yaml("live:\n  enabled: 1\n"))
 
     def test_impossible_settings_are_rejected(self):
-        with self.assertRaisesRegex(ConfigError, "exit_mode"):
-            load_config(write_yaml("exits:\n  exit_mode: maker\n"))
+        for text, name in (("exits:\n  hold_max_ms: 0\n", "hold_max_ms"),
+                           ("strategy:\n  resend_step_bp: 0\n", "resend_step_bp"),
+                           ("strategy:\n  entry_margin_bp_by_symbol: {ETHUSDT: 0}\n", "entry margins"),
+                           ("strategy:\n  ratio_window_s: 20\n", "ratio_min_samples")):
+            with self.assertRaisesRegex(ConfigError, name):
+                load_config(write_yaml(text))
         with self.assertRaisesRegex(ConfigError, "max_pos_notional_usd"):
             load_config(write_yaml("risk:\n  order_notional_usd: 500\n  max_pos_notional_usd: 100\n"))
         with self.assertRaisesRegex(ConfigError, "popdex_topics"):
@@ -58,12 +61,12 @@ class ConfigTest(unittest.TestCase):
         cfg = load_config(write_yaml("live:\n  enabled: true\nrisk:\n  daily_loss_limit_usd: 50\n"))
         self.assertTrue(cfg.live.enabled)
 
-    def test_per_symbol_threshold_and_symbol_map(self):
+    def test_per_symbol_margin_and_symbol_map(self):
         cfg = load_config(write_yaml(
-            "strategy:\n  threshold_bp_by_symbol: {ETHUSDT: 12}\nsymbol_map: {kPEPEUSDT: 1000PEPEUSDT}\n"
+            "strategy:\n  entry_margin_bp_by_symbol: {ETHUSDT: 12}\nsymbol_map: {kPEPEUSDT: 1000PEPEUSDT}\n"
         ))
-        self.assertEqual(cfg.strategy.threshold_for("ETHUSDT"), 12.0)
-        self.assertEqual(cfg.strategy.threshold_for("BTCUSDT"), 10.0)
+        self.assertEqual(cfg.strategy.entry_margin_for("ETHUSDT"), 12.0)
+        self.assertEqual(cfg.strategy.entry_margin_for("BTCUSDT"), 10.0)
         self.assertEqual(cfg.binance_symbol("kPEPEUSDT"), "1000PEPEUSDT")
         self.assertEqual(cfg.binance_symbol("BTCUSDT"), "BTCUSDT")
 
