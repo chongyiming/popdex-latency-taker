@@ -85,6 +85,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 1. 按「① 连接钱包」，选持有这个账户的钱包地址。
 2. 看清楚页面上的内容：授权哪个地址、替哪个账户下单、什么时候到期。
 3. 按「③ 签名并发送」，在钱包里确认。钱包显示的是 "PopDEX User Transaction" 签名请求，**不需要切换网络**。
+4. 钱包报错、签不了的话，按「备用：普通交易」（2026-12-25 遇到过 OKX 钱包报 "Unable to submit your transaction"）。钱包会先问要不要添加并切换到 PopDEX 网络（chain id 2184，免手续费），同意后弹出一笔普通交易。收款地址是 PopDEX 的系统合约（转账是 `0x…1003`，授权是 `0x…1008`），金额显示 0，这是对的，确认就行。两个按钮只会成功一次，不会重复转。
 
 页面和终端都会显示结果，有 ✅ 就是成功。不想做了就关掉页面，什么都不会发生。
 
@@ -395,6 +396,39 @@ cd ~/popdex-latency-taker && .venv/bin/python -m popdex_taker --config config/lo
 - 30 轮还是有不少运气成分，只够决定要不要往下试。
 - 每单 20 USDT 时，就算 0x1986 的每一笔都被我们抢到，一天也只有约 1.4 USDT（一般的一天约 0.55）。t3.micro 一天约 0.33 美元。所以这一步是看能不能成交、每轮赚不赚，不是为了赚钱。
 - 主网代理 2026-12-29 15:40 UTC 到期。要跑过那天，先在 Mac 上延长，见「代理快到期」。
+
+**结果（2026-12-24 16:50 到 12-25 21:07，UTC+8，约 28 小时）：** 做完 30 轮，18 赚 12 亏，扣手续费后 +0.161 USDT。按上面的标准，可以谈加大每单。
+- 开仓 1,760 单，成交 42 单。30 轮里 23 轮在 WLD；BTC、ETH 没成交过。
+- 同一段时间的机器费约 0.38 美元，连机器费一起算还是小亏。
+
+### 9.5 加钱，每单改成 100（2026-12-25 起）
+
+子账户从约 40 加到约 210 USDT，每单从 20 改成 100。每个币最多 200、合计最多 300，会自动跟着变；3 倍杠杆最多占用约 100 USDT 保证金。每日亏损上限没有动，还是 2 USDT：9.4 的 30 轮就算全部放大 5 倍，一天里最深也只亏约 1.1 USDT。
+
+**顺序不能换：先停程序，再转钱，最后启动。** 每日亏损是「现在的权益减当天开始时的权益」，转进来的钱会被当成赚的。不重记当天的起点，要亏掉约 172 USDT 才会停。
+
+**1. AWS：停程序。** 回到窗口按 Ctrl-C，等它撤单全平、自己退出：
+
+```bash
+tmux new -A -s live-mainnet
+```
+
+**2. Mac：转 170 USDT 进子账户，在钱包里签名。** 主账户不够就先在 PopDEX 网页充值。签名报错就按「备用：普通交易」，见第 5 步。最后会显示子账户的权益，应该是 210 左右：
+
+```bash
+.venv/bin/python -m popdex_taker --network mainnet wallet to-subaccount --sub 0x子账户地址 --amount 170
+```
+
+**3. AWS：在第 1 步的窗口里运行。** 一次做完：每单改成 100、每单 20 的日志移到 `logs/at20`、当天的起点移到 `state/old`（启动时重记）、开 live：
+
+```bash
+cd ~/popdex-latency-taker && sed -i 's/^  order_notional_usd: *[0-9.]*/  order_notional_usd: 100/' config/local_mainnet.yaml && mkdir -p logs/at20 state/old && mv -n logs/live_*.jsonl logs/at20/ ; mv state/day_mainnet_*.json state/old/ ; .venv/bin/python -m popdex_taker --config config/local_mainnet.yaml live --live --duration 86400
+```
+
+- 输入地址前核对：每笔 100、每个品种最多 200、合计最多 300、杠杆 3。
+- 启动后核对：「今天开始时 USDT 权益」和「现在」都是 210 左右。前一个还是 40 的话，马上按 Ctrl-C：这时亏损上限不起作用。
+
+**标准：** 从换成 100 开始重新数 30 轮。扣掉手续费和机器费后是亏的，就停；是赚的，就接着跑。到了每日亏损上限也停。
 
 ### 后台运行的另一种方法：nohup
 

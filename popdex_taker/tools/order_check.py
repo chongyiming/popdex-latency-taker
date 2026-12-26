@@ -224,7 +224,7 @@ class OrderCheck:
                                     miss_price, qty)
         prep = await self.sender.prepare({"placeOrder": (E.ORDER_CONTRACT, sample)})
         self.record("prepare", True, f"chain {prep['chain_id']}，gasPrice {prep['gas_price']}，"
-                    f"估算 {prep['gas_estimates']} → gasLimit {prep['gas_limit']}")
+                    f"估算 {prep['gas_estimates']} → gasLimit {prep['gas_limit']}，下单用 {prep['order_gas_limit']}")
 
         print(f"\n接下来会在 {cfg.account.network.upper()} 用账户 {self.account} 真实下单：{self.symbol} "
               f"每笔约 {plain(qty)}（约 {plain((qty * ask).quantize(Decimal('0.01')))} USD），开平各两次。", flush=True)

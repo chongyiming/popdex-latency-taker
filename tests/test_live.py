@@ -209,6 +209,9 @@ class LiveTest(unittest.TestCase):
         self.assertEqual(self.pd.positions.get("BTCUSDT", 0), 0)
         self.assertIn("cancelAllOrders", self.pd.calls)
         self.assertIn("closeAllPositions", self.pd.calls)
+        self.assertEqual(self.pd.gas_limits["placeOrder"], {21_000})  # entry and exit: it decides the place in the block
+        self.assertEqual(self.pd.gas_limits["closeAllPositions"], {180_000})  # the rest: twice the estimate, as before
+        self.assertIn("gas 上限：每张单 21000，其他操作 180000", "\n".join(self.lines))
 
         rows = self.rows()
         types = [r["type"] for r in rows]

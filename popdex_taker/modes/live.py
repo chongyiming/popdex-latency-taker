@@ -616,6 +616,7 @@ class LiveRunner:
         sample = E.place_order_call(self.account, "e1x1-1", first.symbol_id, E.order_params(E.BUY, E.IOC),
                                     first.tick_size, first.min_qty)
         gas = await self.sender.prepare({"placeOrder": (E.ORDER_CONTRACT, sample)})
+        self.out(f"gas 上限：每张单 {gas['order_gas_limit']}，其他操作 {gas['gas_limit']}")
         self.journal.write({"type": "start", "network": cfg.account.network, "account": self.account,
                             "agent": self.key.address, "symbols": list(self.specs), "gas": gas,
                             "strategy": vars(cfg.strategy), "exits": vars(cfg.exits), "risk": vars(cfg.risk)})

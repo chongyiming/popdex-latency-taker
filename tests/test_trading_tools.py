@@ -16,7 +16,7 @@ from pathlib import Path
 from threading import Thread
 
 from popdex_taker.chain import encode as E
-from popdex_taker.chain.client import Blocked, PopdexHttp, RateLimited
+from popdex_taker.chain.client import Blocked, PopdexHttp, RateLimited, RpcError, rpc_sync
 from popdex_taker.chain.orders import OrderSender
 from popdex_taker.chain.signer import AgentKey
 from popdex_taker.config import apply_network, load_config
@@ -272,6 +272,45 @@ class WalletTest(FakeExchangeCase):
         self.assertEqual(int.from_bytes(prepared.data[-32:], "big"), 12_500_000)
         with self.assertRaises(ActionError):
             WalletAction(self.cfg, "to-subaccount", sub="0x" + "77" * 20, amount="0.0000001").prepare(self.main)
+
+    def send_like_a_wallet(self, tx: dict) -> str:
+        """What the wallet does with eth_sendTransaction: sign a normal transaction and send it."""
+        raw, _ = AgentKey(bytes.fromhex(WALLET_KEY)).sign_legacy(
+            chain_id=int(tx["chainId"], 16), nonce=int(tx["nonce"], 16), gas_price=0, gas=int(tx["gas"], 16),
+            to=tx["to"], data=bytes.fromhex(tx["data"][2:]), value=int(tx["value"], 16))
+        return rpc_sync(self.cfg.endpoints.popdex_rpc, "eth_sendRawTransaction", ["0x" + raw.hex()])
+
+    def test_transfer_as_a_normal_transaction(self):
+        sub = "0x" + "77" * 20
+        self.fake.subaccounts.append(sub)
+        session = WalletSession(self.cfg, WalletAction(self.cfg, "to-subaccount", sub=sub, amount="170"))
+        plain = session.prepare(self.main, 1)["plain"]
+        self.assertEqual(plain["chain"]["chainId"], hex(34952))
+        self.assertEqual(plain["chain"]["rpcUrls"], [self.cfg.endpoints.popdex_rpc])
+        self.assertEqual((plain["tx"]["from"], plain["tx"]["to"], plain["tx"]["value"]), (self.main, E.TOKEN_CONTRACT, "0x0"))
+        with self.assertRaises(ActionError):
+            session.sent("0x12")  # not a transaction hash
+        result = session.sent(self.send_like_a_wallet(plain["tx"]))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.fake.transfers, [(E.ZERO_ADDRESS, sub, 170_000_000)])
+        self.assertTrue(session.finished.is_set())
+
+    def test_money_is_never_sent_twice(self):
+        sub = "0x" + "77" * 20
+        self.fake.subaccounts.append(sub)
+        session = WalletSession(self.cfg, WalletAction(self.cfg, "to-subaccount", sub=sub, amount="170"))
+        plain = session.prepare(self.main, 1)["plain"]
+        session.prepare(self.main, 34952)  # asking again before anything was sent is fine
+        digest = session.pending.digest
+        self.send_like_a_wallet(plain["tx"])  # it went out, but the wallet reported an error to the page
+        with self.assertRaises(ActionError) as ctx:
+            session.prepare(self.main, 34952)
+        self.assertIn("不再发第二次", str(ctx.exception))
+        with self.assertRaises(RpcError):
+            self.send_like_a_wallet(plain["tx"])  # the same nonce again
+        with self.assertRaises(ActionError):
+            session.submit(self.sign(digest))  # the signature button after that
+        self.assertEqual(len(self.fake.transfers), 1)
 
     def test_page_needs_the_token_and_local_host(self):
         session = WalletSession(self.cfg, WalletAction(self.cfg, "revoke-agent", agent=self.key.address))

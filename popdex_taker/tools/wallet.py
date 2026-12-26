@@ -12,12 +12,17 @@ link) and opens it in the browser. Connect the wallet that owns the PopDEX accou
 what will happen, and sign. The wallet signs an EIP-712 "UserAction"; this program checks who
 signed, wraps it as a PopDEX transaction (type 0x7f), sends it, waits for the receipt and
 checks the result with the REST API. The wallet's private key never leaves the wallet.
+
+Some wallets fail to sign that message. The page's second button then asks the wallet to send
+the same call as a normal transaction on the PopDEX network. Only one of the two can go through:
+once the wallet's nonce has moved, this program refuses to prepare anything else.
 """
 
 from __future__ import annotations
 
 import hmac
 import json
+import re
 import secrets
 import threading
 import time
@@ -36,6 +41,7 @@ from ..util import iso_utc
 
 DAY_MS = 86_400_000
 RECEIPT_WAIT_S = 30.0
+PLAIN_GAS_LIMIT = 300_000  # for a normal transaction; gas costs nothing on PopDEX
 
 
 class ActionError(Exception):
@@ -222,13 +228,14 @@ def _ms(value) -> str:
 
 
 class WalletSession:
-    """State of one page: prepare -> (wallet signs) -> submit."""
+    """State of one page: prepare -> (wallet signs) -> submit, or prepare -> (wallet sends) -> sent."""
 
     def __init__(self, cfg: Config, action: WalletAction) -> None:
         self.cfg = cfg
         self.action = action
         self.token = secrets.token_urlsafe(18)
         self.pending: Prepared | None = None
+        self.first_nonce: dict[str, int] = {}  # wallet -> its nonce when the page first saw it
         self.finished = threading.Event()
         self.lock = threading.Lock()
         self.result_lines: list[str] = []
@@ -246,6 +253,15 @@ class WalletSession:
             return None
         return None if info is None else info["exists"]
 
+    def _next_nonce(self, main: str) -> int:
+        """The wallet's next nonce. It must not have moved since the page first saw it: then
+        something was already sent, and sending again could move the money twice."""
+        nonce = int(self._rpc("eth_getTransactionCount", [main, "pending"]), 16)
+        if nonce != self.first_nonce.setdefault(main, nonce):
+            raise ActionError("打开这个页面以后，这个钱包已经发出过一笔交易，所以不再发第二次。"
+                              "先查结果；确定没有成功，再重新运行命令。")
+        return nonce
+
     def prepare(self, address: str, signature_chain_id: int) -> dict:
         main = _check_address(address, "钱包地址")
         if not isinstance(signature_chain_id, int) or signature_chain_id <= 0:
@@ -253,7 +269,7 @@ class WalletSession:
         if self.account_exists(main) is False:
             raise ActionError(no_account_message(main, self.cfg.account.network))
         prepared = self.action.prepare(main)
-        prepared.nonce = int(self._rpc("eth_getTransactionCount", [main, "pending"]), 16)
+        prepared.nonce = self._next_nonce(main)
         prepared.signature_chain_id = signature_chain_id
         target = self.cfg.endpoints.popdex_chain_id
         prepared.digest = G.user_action_digest(signature_chain_id=signature_chain_id, target_chain_id=target,
@@ -262,7 +278,18 @@ class WalletSession:
                                          to=prepared.to, nonce=prepared.nonce, data=prepared.data)
         with self.lock:
             self.pending = prepared
-        return {"account": main, "lines": prepared.lines, "typedData": typed}
+        return {"account": main, "lines": prepared.lines, "typedData": typed, "plain": self._plain(prepared)}
+
+    def _plain(self, prepared: Prepared) -> dict:
+        """The same call as a normal transaction that the wallet sends itself, and the network to add."""
+        ends, testnet = self.cfg.endpoints, self.cfg.account.network == "testnet"
+        chain = {"chainId": hex(ends.popdex_chain_id), "chainName": "PopDEX Testnet" if testnet else "PopDEX",
+                 "nativeCurrency": {"name": "Gas (free)", "symbol": "GAS", "decimals": 18},
+                 "rpcUrls": [ends.popdex_rpc],
+                 "blockExplorerUrls": [f"https://{'testnet-' if testnet else ''}app.popdex.xyz/explorer"]}
+        tx = {"from": prepared.main, "to": prepared.to, "data": "0x" + prepared.data.hex(), "value": "0x0",
+              "gas": hex(PLAIN_GAS_LIMIT), "nonce": hex(prepared.nonce), "chainId": chain["chainId"]}
+        return {"chain": chain, "tx": tx}
 
     def submit(self, signature_hex: str) -> dict:
         with self.lock:
@@ -276,6 +303,7 @@ class WalletSession:
         signer = G.recover_signer(prepared.digest, signature)
         if not G.same_address(signer, prepared.main):
             raise ActionError(f"签名来自 {signer}，不是 {prepared.main}。没有发送。")
+        self._next_nonce(prepared.main)
         raw, tx_hash = G.user_action_tx(target_chain_id=self.cfg.endpoints.popdex_chain_id,
                                         signature_chain_id=prepared.signature_chain_id, nonce=prepared.nonce,
                                         to=prepared.to, data=prepared.data, signature=signature)
@@ -286,6 +314,19 @@ class WalletSession:
             if "core account not found" in exc.message.lower():
                 raise ActionError(no_account_message(prepared.main, self.cfg.account.network, True)) from None
             raise ActionError(f"PopDEX 拒绝了这笔交易：{exc.message}") from None
+        return self._finish(prepared, tx)
+
+    def sent(self, tx_hash: str) -> dict:
+        """The wallet sent the normal transaction itself: wait for it and check the result."""
+        with self.lock:
+            prepared = self.pending
+        if prepared is None:
+            raise ActionError("先连接钱包")
+        if not re.fullmatch(r"0x[0-9a-fA-F]{64}", tx_hash):
+            raise ActionError(f"钱包没有给出交易哈希：{tx_hash!r}")
+        return self._finish(prepared, tx_hash)
+
+    def _finish(self, prepared: Prepared, tx: str) -> dict:
         with self.lock:
             self.pending = None
         lines = [f"已发送，交易哈希 {tx}"]
@@ -329,12 +370,16 @@ pre{background:#f5f5f5;padding:12px;white-space:pre-wrap;word-break:break-all}
 <p class="note">网络：<b>__NETWORK__</b>（PopDEX chain id __CHAIN__）。步骤：① 连接钱包 → ② 看清楚下面的内容 →
 ③ 在钱包里签名。签名后，这个程序把交易发给 PopDEX 并检查结果。钱包里看到的是
 “PopDEX User Transaction”签名请求，不需要切换网络。</p>
-<button id="connect">① 连接钱包</button><button id="sign" disabled>③ 签名并发送</button>
+<p class="note">③ 在钱包里报错、签不了时，再用「备用」：钱包会先问要不要添加并切换到 PopDEX 网络（免手续费），
+同意后弹出一笔普通交易，确认就行。两个按钮只会成功一次，不会重复。</p>
+<button id="connect">① 连接钱包</button><button id="sign" disabled>③ 签名并发送</button><button id="send" disabled>备用：普通交易</button>
 <pre id="out">还没连接钱包。</pre>
 <script>
 const T = new URLSearchParams(location.search).get("t");
+const CHAIN = __CHAIN__;
 const out = document.getElementById("out");
 const signBtn = document.getElementById("sign");
+const sendBtn = document.getElementById("send");
 let account = null, typed = null;
 function show(text, cls) { out.textContent = text; out.className = cls || ""; }
 async function api(path, body) {
@@ -344,30 +389,49 @@ async function api(path, body) {
   if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
   return j;
 }
+function wallet(method, params) { return window.ethereum.request({method: method, params: params || []}); }
+async function chainNow() { return parseInt(await wallet("eth_chainId"), 16); }
+function lock(on) { signBtn.disabled = sendBtn.disabled = on; }
 document.getElementById("connect").onclick = async () => {
-  signBtn.disabled = true;
+  lock(true);
   try {
     if (!window.ethereum) throw new Error("这个浏览器没有钱包插件。请在装了钱包插件的浏览器里打开这个网址。");
-    const accounts = await window.ethereum.request({method: "eth_requestAccounts"});
-    account = accounts[0];
-    const chainId = parseInt(await window.ethereum.request({method: "eth_chainId"}), 16);
+    account = (await wallet("eth_requestAccounts"))[0];
     show("准备中……");
-    const p = await api("/api/prepare", {address: account, chainId: chainId});
+    const p = await api("/api/prepare", {address: account, chainId: await chainNow()});
     typed = p.typedData;
     show("钱包地址：" + p.account + "\\n\\n" + p.lines.join("\\n") +
-         "\\n\\n确认无误后按 ③。如果不对，直接关掉这个页面，什么都不会发生。");
-    signBtn.disabled = false;
+         "\\n\\n确认无误后按 ③。如果不对，直接关掉这个页面，什么都不会发生。" +
+         "\\n\\n（用「备用」的话，钱包里会显示：收款地址 " + p.plain.tx.to + "，金额 0。这是 PopDEX 的系统合约，是对的。）");
+    lock(false);
   } catch (e) { show("出错：" + (e.message || e), "err"); }
 };
+function done(r) { show(r.lines.join("\\n") + "\\n\\n可以关掉这个页面了。", r.ok ? "ok" : "err"); }
 signBtn.onclick = async () => {
-  signBtn.disabled = true;
+  lock(true);
   try {
-    const sig = await window.ethereum.request({method: "eth_signTypedData_v4",
-      params: [account, JSON.stringify(typed)]});
+    const sig = await wallet("eth_signTypedData_v4", [account, JSON.stringify(typed)]);
     show("已签名，正在发送并等待上链（最多 30 秒）……");
-    const r = await api("/api/submit", {signature: sig});
-    show(r.lines.join("\\n") + "\\n\\n可以关掉这个页面了。", r.ok ? "ok" : "err");
-  } catch (e) { show("出错：" + (e.message || e), "err"); signBtn.disabled = false; }
+    done(await api("/api/submit", {signature: sig}));
+  } catch (e) { show("出错：" + (e.message || e) + "\\n\\n钱包签不了的话，改按「备用：普通交易」。", "err"); lock(false); }
+};
+sendBtn.onclick = async () => {
+  lock(true);
+  try {
+    const plain = (await api("/api/prepare", {address: account, chainId: CHAIN})).plain;
+    const id = [{chainId: plain.chain.chainId}];
+    if (await chainNow() !== CHAIN) {
+      show("钱包会问要不要添加、切换到 PopDEX 网络，都同意……");
+      try { await wallet("wallet_switchEthereumChain", id); }
+      catch (e) { await wallet("wallet_addEthereumChain", [plain.chain]); }
+      if (await chainNow() !== CHAIN) await wallet("wallet_switchEthereumChain", id);
+    }
+    if (await chainNow() !== CHAIN) throw new Error("钱包没有切换到 PopDEX 网络，什么都没有发送。");
+    show("在钱包里确认这笔交易……");
+    const hash = await wallet("eth_sendTransaction", [plain.tx]);
+    show("已发送，正在等待上链（最多 30 秒）……");
+    done(await api("/api/sent", {txHash: hash}));
+  } catch (e) { show("出错：" + (e.message || e), "err"); lock(false); }
 };
 </script></body></html>
 """
@@ -407,7 +471,7 @@ def make_handler(session: WalletSession, port: int) -> type[BaseHTTPRequestHandl
 
         def do_POST(self) -> None:
             path = urlparse(self.path).path
-            if path not in ("/api/prepare", "/api/submit") or not self._allowed():
+            if path not in ("/api/prepare", "/api/submit", "/api/sent") or not self._allowed():
                 self._json(404, {"error": "not found"})
                 return
             try:
@@ -417,6 +481,8 @@ def make_handler(session: WalletSession, port: int) -> type[BaseHTTPRequestHandl
                 body = json.loads(self.rfile.read(length))
                 if path == "/api/prepare":
                     result = session.prepare(str(body.get("address")), body.get("chainId"))
+                elif path == "/api/sent":
+                    result = session.sent(str(body.get("txHash")))
                 else:
                     result = session.submit(str(body.get("signature")))
             except ActionError as exc:

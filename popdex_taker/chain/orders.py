@@ -17,7 +17,13 @@ from . import encode as E
 from .client import PopdexHttp, RpcError, SendResult
 from .signer import AgentKey, TimestampNonce
 
-FALLBACK_GAS_LIMIT = 300_000  # used only when the node cannot estimate; gas costs nothing here
+# The gas limit written in every order, entry or exit. Gas costs nothing here, but in the public
+# blocks orders with 21,000 or less stand in front of orders with a large limit that were signed at
+# the same moment. Ours used to say 100 million, more than a whole block's 40 million. 21,000 is
+# what 0x1986 writes (docs/RULES.md, section 6).
+ORDER_GAS_LIMIT = 21_000
+# The other calls (closeAllPositions, cancelAllOrders, settings) keep twice the node's estimate.
+FALLBACK_GAS_LIMIT = 300_000  # used only when the node cannot estimate
 MIN_GAS_LIMIT = 50_000
 
 
@@ -52,16 +58,17 @@ class OrderSender:
         numbers = [v for v in estimates.values() if isinstance(v, int)]
         self.gas_limit = max(MIN_GAS_LIMIT, 2 * max(numbers)) if numbers else FALLBACK_GAS_LIMIT
         return {"chain_id": chain_id, "gas_price": self.gas_price, "gas_estimates": estimates,
-                "gas_limit": self.gas_limit}
+                "gas_limit": self.gas_limit, "order_gas_limit": ORDER_GAS_LIMIT}
 
     def client_oid(self, tag: str, symbol_id: int) -> str:
         """Unique and readable: tag + symbol id + ms time + sequence, e.g. e20000x1797782400123-7."""
         return f"{tag}{symbol_id}x{int(time.time() * 1000)}-{next(self._seq)}"
 
-    async def send(self, to: str, data: bytes) -> SendResult:
+    async def send(self, to: str, data: bytes, gas_limit: int | None = None) -> SendResult:
+        gas = self.gas_limit if gas_limit is None else gas_limit
         nonce = self.nonce.next()
         raw, tx_hash = self.key.sign_legacy(chain_id=self.chain_id, nonce=nonce, gas_price=self.gas_price,
-                                            gas=self.gas_limit, to=to, data=data)
+                                            gas=gas, to=to, data=data)
         result = await self.http.send_raw(raw)
         result.nonce = nonce
         if result.tx_hash is None:
@@ -72,7 +79,8 @@ class OrderSender:
                     qty: Decimal, *, reduce_only: bool = False) -> SendResult:
         params = E.order_params(side, time_in_force, reduce_only=reduce_only)
         return await self.send(E.ORDER_CONTRACT,
-                               E.place_order_call(self.account, client_oid, symbol_id, params, price, qty))
+                               E.place_order_call(self.account, client_oid, symbol_id, params, price, qty),
+                               ORDER_GAS_LIMIT)
 
     async def cancel(self, client_oid: str) -> SendResult:
         return await self.send(E.ORDER_CONTRACT, E.cancel_order_call(self.account, client_oid))

@@ -93,8 +93,10 @@ class FakePopdex:
         self.leverage = {"BTCUSDT": 20, "ETHUSDT": 20}
         self.agents: dict[str, dict] = {agent.lower(): {"delegator": account, "expiresAt": str(int(time.time() * 1000) + 86_400_000)}}
         self.subaccounts: list[str] = []
+        self.transfers: list[tuple[str, str, int]] = []  # internalTransfer calls: (from, to, units)
         self.calls: list[str] = []  # names of the calls received, in order
         self.rpc_methods: Counter = Counter()  # JSON-RPC methods received
+        self.gas_limits: dict[str, set[int]] = {}  # call name -> gas limits seen (agent transactions)
         self.rest_paths: Counter = Counter()  # REST paths received (the account ones)
         self.cold_after_s: float | None = None  # tests: a send after this long without one waits cold_delay_s
         self.cold_delay_s = 0.0
@@ -368,6 +370,8 @@ class FakePopdex:
             sender = G.recover_signer(digest, r.rjust(32, b"\0") + s.rjust(32, b"\0") + bytes([_int(y)]))
             if sender.lower() != self.main.lower():
                 raise ValueError("Core account not found for sender")
+            if _int(nonce) != self.main_nonce:  # both kinds of transaction share one nonce sequence
+                raise ValueError("invalid nonce")
             self.main_nonce += 1
         else:
             nonce, gas_price, gas, to, value, data, v, r, s = rlp_decode(raw)
@@ -375,11 +379,17 @@ class FakePopdex:
             unsigned = G.rlp_encode([_int(nonce), _int(gas_price), _int(gas), to, _int(value), data, self.chain_id, 0, 0])
             sender = G.recover_signer(E.keccak256(unsigned),
                                       r.rjust(32, b"\0") + s.rjust(32, b"\0") + bytes([recid]))
-            if sender.lower() != self.agent.lower():
+            if sender.lower() == self.main.lower():
+                if _int(nonce) != self.main_nonce:
+                    raise ValueError("invalid nonce")
+                self.main_nonce += 1
+            elif sender.lower() != self.agent.lower():
                 raise ValueError(f"unknown sender {sender}")
-            if self.agents.get(self.agent.lower()) is None:
+            elif self.agents.get(self.agent.lower()) is None:
                 raise ValueError("agent not approved")
         logs = await self.execute("0x" + to.hex(), data)
+        if raw[:1] != b"\x7f":
+            self.gas_limits.setdefault(self.calls[-1], set()).add(_int(gas))
         self.block += 1
         self.block_ts[self.block] = int(time.time() * 1000)
         failed = any(not event.succeeded for event in E.decode_order_events({"logs": logs}))
@@ -421,6 +431,8 @@ class FakePopdex:
             agent = "0x" + words[0][12:].hex()
             self.agents[agent.lower()] = {"delegator": G.checksum_address(words[1][12:]),
                                           "expiresAt": str(_int(words[3])), "name": words[2].rstrip(b"\0").decode()}
+        elif name == E.INTERNAL_TRANSFER:
+            self.transfers.append(("0x" + words[1][12:].hex(), "0x" + words[2][12:].hex(), _int(words[3])))
         elif name == E.REVOKE_AGENT:
             self.agents.pop("0x" + words[0][12:].hex(), None)
         elif name == E.CREATE_SUBACCOUNT:
