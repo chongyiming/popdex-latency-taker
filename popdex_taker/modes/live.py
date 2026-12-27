@@ -53,6 +53,7 @@ log = logging.getLogger("live")
 
 RECEIPT_FIRST_S = 0.3
 RECEIPT_POLLS = 4
+RECEIPT_BUSY_WEIGHT = 300  # this much of the request budget used (1,200 in 60 s): the rest is for the orders
 GAS_REFRESH_S = 30.0
 WARM_CONNECTIONS = 6  # orders overlap: this many are kept open, so none waits for a new handshake
 STATUS_EVERY_S = 60.0
@@ -359,11 +360,16 @@ class LiveRunner:
             await self._receipt(order.oid, result.tx_hash)
 
     async def _receipt(self, oid: str, tx: str) -> None:
-        """Block, transactionIndex and OrderCreate.succeeded, for the log (weight 2 a poll)."""
-        await asyncio.sleep(RECEIPT_FIRST_S)
+        """Block, transactionIndex and OrderCreate.succeeded, for the log (weight 2 a poll, an order
+        itself is 1). On 2026-12-27 the request budget ran out in the busiest minute, very likely through
+        these look-ups, and no entry went out for 58 s. So when a lot is going on, only an order without
+        its final push is looked up: that is how we learn that it was never made."""
         for _ in range(RECEIPT_POLLS):
-            weight = self.engine.risk.weight_used
-            if weight is not None and weight >= self.cfg.risk.max_ip_weight_used:
+            await asyncio.sleep(RECEIPT_FIRST_S)
+            weight, order = self.engine.risk.weight_used or 0, self.engine.orders.get(oid)
+            if weight >= self.cfg.risk.max_ip_weight_used:
+                return
+            if weight >= RECEIPT_BUSY_WEIGHT and (order is None or order.done):
                 return
             try:
                 receipt = await self.http.rpc("eth_getTransactionReceipt", [tx])
@@ -372,7 +378,6 @@ class LiveRunner:
             if receipt:
                 self._guard(self.engine.on_receipt, oid, receipt_info(receipt))
                 return
-            await asyncio.sleep(RECEIPT_FIRST_S)
 
     async def _close_symbol(self, symbol: str) -> None:
         results = await kill(self.sender, [self.ids[symbol]])

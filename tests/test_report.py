@@ -106,6 +106,14 @@ class ReportTest(unittest.TestCase):
                                            "busy_10ms": 2, "woken_late_10ms": 3})  # the older rows cannot tell
         self.assertIn("≥10 ms 里程序在忙 2 次，机器没按时叫醒 3 次", format_report(rep, "test"))
 
+    def test_request_budget(self):
+        rows = [{"type": "status", "t": (T0 + ms) * 1000, "weight_used": w}
+                for ms, w in ((30_000, 240), (60_100, 905), (90_000, 300))]
+        rep = build_report(ROWS + rows)
+        self.assertEqual(rep["ip_weight"], {"max": 905, "t": (T0 + 60_100) * 1000, "entries": 3})  # eA is older
+        self.assertIn("60 秒里用掉的请求额度（上限 1200）：最多 905（12-20 20:54 UTC，那 60 秒里开仓单 3 笔）",
+                      format_report(rep, "test"))
+
     def test_too_few_books_and_an_empty_log(self):
         rep = build_report(ROWS[:2])
         self.assertIsNone(rep["landing"]["block_ms"])
@@ -116,6 +124,7 @@ class ReportTest(unittest.TestCase):
         self.assertIn("币安到我们（收到−E）—", empty)
         self.assertIn("程序卡顿：信号时 —；整段 —", empty)
         self.assertIn("各 k 的成交（成交/开仓单）：—", empty)
+        self.assertIn("60 秒里用掉的请求额度（上限 1200）：—", empty)
 
     def test_a_log_of_the_old_rule(self):
         def signal(trade, decision, what):

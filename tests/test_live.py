@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest import mock
 from pathlib import Path
 
@@ -77,6 +78,26 @@ class StatusLineTest(unittest.TestCase):
     def test_coins_that_are_ready(self):
         self.assertEqual(ready_text({"BTCUSDT": True, "ETHUSDT": True}), "2/2")
         self.assertEqual(ready_text({"BTCUSDT": True, "ETHUSDT": False}), "1/2（还差 ETHUSDT）")
+
+
+class ReceiptTest(unittest.TestCase):
+    """The look-ups for the log leave the request budget to the orders."""
+
+    def polls(self, weight_used, done: bool) -> int:
+        """How often a receipt that never comes is asked for."""
+        rpc = mock.AsyncMock(return_value=None)
+        engine = SimpleNamespace(risk=SimpleNamespace(weight_used=weight_used), orders={"e1": SimpleNamespace(done=done)})
+        runner = SimpleNamespace(cfg=load_config(None), http=SimpleNamespace(rpc=rpc), engine=engine)
+        with mock.patch("popdex_taker.modes.live.RECEIPT_FIRST_S", 0):
+            asyncio.run(LiveRunner._receipt(runner, "e1", "0x1"))
+        return rpc.await_count
+
+    def test_fewer_look_ups_when_busy(self):
+        self.assertEqual(self.polls(None, done=True), 4)
+        self.assertEqual(self.polls(299, done=True), 4)
+        self.assertEqual(self.polls(300, done=True), 0)  # its push has told us what we need
+        self.assertEqual(self.polls(300, done=False), 4)  # no push: it may never have been made
+        self.assertEqual(self.polls(900, done=False), 0)  # what is left is for getting out
 
 
 class DayEquityTest(unittest.TestCase):

@@ -22,7 +22,7 @@ from __future__ import annotations
 import math
 import statistics
 from collections import Counter, defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterable
@@ -201,6 +201,8 @@ def build_report(rows: list[dict]) -> dict:
     if told:
         busy = sum(x["busy_10ms"] for x in told)
         loop_lag["busy_10ms"], loop_lag["woken_late_10ms"] = busy, sum(x["over_10ms"] for x in told) - busy
+    used = [r for r in by_type["status"] if r.get("weight_used") is not None and r.get("t")]
+    top = max(used, key=lambda r: r["weight_used"], default=None)  # one status row a minute, each about the last 60 s
     bns = [s["bn"] for s in seen
            if isinstance(s.get("bn"), dict) and s["bn"].get("T") and s["bn"].get("E") and s["bn"].get("recv_us")]
     filled_chances = sum(1 for c in chances if any(map(_filled, c)))
@@ -239,6 +241,8 @@ def build_report(rows: list[dict]) -> dict:
             "land_ms": spread(x["land_ms"] for x in landings.values()),
             "rough": sum(1 for x in landings.values() if x["rough"]),
         },
+        "ip_weight": {"max": top["weight_used"], "t": top["t"], "entries": sum(
+            0 <= top["t"] - _sent(o) < 60_000_000 for o in entries)} if top else None,
         "order_errors": dict(list(counts(o.get("error") for o in orders if o.get("error")).items())[:10]),
         "rejects": len(by_type["reject"]),
         "alerts": counts(a.get("code") for a in by_type["alert"]),
@@ -304,6 +308,9 @@ def format_report(rep: dict, day: str, network: str | None = None) -> str:
     title = day if len(days) == 1 else f"{days[0]} 到 {days[-1]}"
     again = f"--date {day}" + (f" --days {len(days)}" if len(days) > 1 else "")
     rate = f"{rep['fill_rate']:.1%}" if rep["fill_rate"] is not None else "—"
+    w = rep["ip_weight"]
+    weight = (f"最多 {w['max']}（{datetime.fromtimestamp(w['t'] / 1e6, timezone.utc):%m-%d %H:%M} UTC，"
+              f"那 60 秒里开仓单 {w['entries']} 笔）") if w else "—"
     lines = [
         f"== live 日报 {title}（UTC{'，' + network if network else ''}） ==",
         *([f"（另有 {rep['other_network_rows']} 行是 {other} 的记录；要看的话：python3 -m popdex_taker "
@@ -340,6 +347,7 @@ def format_report(rep: dict, day: str, network: str | None = None) -> str:
         f"  各 k 的成交（成交/开仓单）：{by_k or '—'}",
         "",
         f"有机会但没下单（每种原因每秒最多记一次）：{_named(rep['skipped'], SKIP_NAMES)}",
+        f"60 秒里用掉的请求额度（上限 1200）：{weight}",
         f"被拒 {rep['rejects']}；下单错误 {rep['order_errors'] or '—'}",
         f"提醒：{rep['alerts'] or '无'}",
     ]
