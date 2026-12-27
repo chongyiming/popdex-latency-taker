@@ -8,9 +8,10 @@ it the same way with a clock of their own.
 The rule is modelled on PopDEX account 0x1986 (docs/RULES.md; it replaces PROMPT.md 3.2–3.7):
 
   entry  PopDEX's ask is entry_margin_bp under the mid price it normally has at Binance's
-         price now (or its bid as far over it): an IOC with exactly that limit. Judged on
-         every quote and every book without waiting for earlier orders, and sent again when a
-         newer block still shows the price or the price has moved on
+         price now (or its bid as far over it): an IOC with exactly that limit, and one more
+         for every resend_step_bp the price is better still, with that much stricter a limit.
+         Judged on every quote and every book without waiting for earlier orders, and sent
+         again when a newer block still shows the price or the price has moved on
   exit   as soon as PopDEX's bid (for a short: ask) is back where it normally is: a
          reduce-only IOC for everything we hold. At the market after hold_max_ms, or once
          that normal price is stop_bp against us. One exit order at a time, until nothing
@@ -145,7 +146,9 @@ class Engine:
         for side in (SELL, BUY):
             sig = find_signal(side, book, fair.mid, self.entry_margin[symbol], st.spec.tick_size)
             if sig is not None and send_again(st.last_sent.get(side), sig, book, self.step):
-                self._entry(st, sig, book, fair, now)
+                if self._entry(st, sig, book, fair, now):
+                    st.last_sent[side] = Sent(sig.limit, book.block)
+                    self._more_entries(st, side, book, fair, now)
 
     def _exit(self, st: SymbolState, book: Book, fair: Fair | None, now: int) -> None:
         if st.exit_open or now - st.last_exit_us < EXIT_GAP_MS * 1000 or not self.risk.can_send(now):
@@ -190,7 +193,8 @@ class Engine:
         loss = (paid - price if held == BUY else price - paid) / paid
         return "stop" if loss >= self.stop_loss else None
 
-    def _entry(self, st: SymbolState, sig: Signal, book: Book, fair: Fair, now: int) -> None:
+    def _entry(self, st: SymbolState, sig: Signal, book: Book, fair: Fair, now: int) -> bool:
+        """Send one entry order, or say why not."""
         why = self._entry_block(st, sig, book, fair, now)
         qty = None
         if why is None:
@@ -198,10 +202,19 @@ class Engine:
             why = "size" if qty is None else None
         if why is not None:
             self._log_skip(st, sig, why, book, fair, now)
-            return
+            return False
         self.risk.note_entry(now)
-        st.last_sent[sig.side] = Sent(sig.limit, book.block)
         self._send(st, ENTRY, sig, qty, book, fair, now)
+        return True
+
+    def _more_entries(self, st: SymbolState, side: int, book: Book, fair: Fair, now: int) -> None:
+        """The price is better than it has to be: more orders at the same moment, each with a limit
+        one step stricter than the one before, as long as the price meets it and there is room."""
+        for n in range(1, self.cfg.strategy.max_orders_at_once):
+            margin = self.entry_margin[st.symbol] + n * self.step
+            sig = find_signal(side, book, fair.mid, margin, st.spec.tick_size)
+            if sig is None or not self._entry(st, sig, book, fair, now):
+                return
 
     def _entry_block(self, st: SymbolState, sig: Signal, book: Book, fair: Fair, now: int) -> str | None:
         """Why a new entry is not allowed now, or None."""

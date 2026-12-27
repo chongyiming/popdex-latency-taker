@@ -46,6 +46,7 @@ class ConfigTest(unittest.TestCase):
     def test_impossible_settings_are_rejected(self):
         for text, name in (("exits:\n  hold_max_ms: 0\n", "hold_max_ms"),
                            ("strategy:\n  resend_step_bp: 0\n", "resend_step_bp"),
+                           ("strategy:\n  max_orders_at_once: 0\n", "max_orders_at_once"),
                            ("strategy:\n  entry_margin_bp_by_symbol: {ETHUSDT: 0}\n", "entry margins"),
                            ("strategy:\n  ratio_window_s: 20\n", "ratio_min_samples")):
             with self.assertRaisesRegex(ConfigError, name):

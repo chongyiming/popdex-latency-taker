@@ -54,6 +54,7 @@ class Harness:
     def __init__(self, **risk):
         self.cfg = load_config(None)
         self.cfg.strategy.symbols = ["BTCUSDT"]
+        self.cfg.strategy.max_orders_at_once = 1  # most tests follow one order; SeveralAtOnceTest does not
         self.cfg.risk.daily_loss_limit_usd = 50.0
         for name, value in risk.items():
             assert hasattr(self.cfg.risk, name), name
@@ -262,6 +263,75 @@ class EntryTest(unittest.TestCase):
             h.jump("88000", "88010")
         self.assertEqual(len(h.rec.placed), 2)
         self.assertEqual(h.rec.of("signal")[-1]["decision"], "entry_rate")
+
+
+class SeveralAtOnceTest(unittest.TestCase):
+    """The better the price, the more orders at the same moment: one for every 2 bp over the margin."""
+
+    def harness(self, at_once=4, **risk):
+        h = Harness(**{"max_pos_notional_usd": 2000.0, "max_gross_notional_usd": 2000.0, **risk})
+        h.cfg.strategy.max_orders_at_once = at_once
+        h.warm()
+        return h
+
+    def limits(self, h):
+        return [o.limit for o in h.rec.placed]
+
+    def test_one_order_for_every_step_the_price_is_better(self):
+        cases = {
+            ("88095", "88105"): ["88011"],  # the ask of 88010 is 10.2 bp under the normal mid: one order
+            ("88115", "88125"): ["88031", "88014"],  # 12.5 bp
+            ("88135", "88145"): ["88051", "88034", "88016"],  # 14.8 bp
+            ("88300", "88310"): ["88216", "88199", "88181", "88163"],  # 33 bp: four at most
+        }
+        for (bid, ask), limits in cases.items():
+            with self.subTest(bid):
+                h = self.harness()
+                h.jump(bid, ask)
+                self.assertEqual(self.limits(h), [D(x) for x in limits])
+                self.assertEqual(len({o.oid for o in h.rec.placed}), len(limits))
+                self.assertTrue(all(o.qty == D("0.0022") and o.purpose == "entry" for o in h.rec.placed))
+
+    def test_shorts_step_the_other_way(self):
+        h = self.harness(at_once=3)
+        h.jump("87700", "87710")
+        self.assertEqual([o.side for o in h.rec.placed], [SELL] * 3)
+        self.assertEqual(self.limits(h), [D("87793"), D("87811"), D("87828")])
+
+    def test_the_position_limit_still_holds(self):
+        h = self.harness(max_pos_notional_usd=400.0)  # twice the order size, as in the example config
+        h.jump()
+        self.assertEqual(self.limits(h), [D("88216"), D("88199")])
+        self.assertEqual(h.rec.of("signal")[-1]["decision"], "size")  # there was no room for a third
+        self.assertLessEqual(sum(o.qty * o.limit for o in h.rec.placed), 400)
+
+    def test_the_rate_limit_still_holds(self):
+        h = self.harness(max_entries_per_min=3)
+        h.jump()
+        self.assertEqual(len(h.rec.placed), 3)
+
+    def test_sent_again_only_when_the_first_limit_moves(self):
+        h = self.harness(at_once=2)
+        h.jump()
+        self.assertEqual(self.limits(h), [D("88216"), D("88199")])
+        h.quote("88310", "88320")  # the first limit moves by 10: under 2 bp (17.6)
+        self.assertEqual(len(h.rec.placed), 2)
+        h.quote("88330", "88340")
+        self.assertEqual(self.limits(h)[2:], [D("88246"), D("88228")])
+        h.advance(100)
+        h.book()  # a newer block still shows the old ask
+        self.assertEqual(len(h.rec.placed), 6)
+
+    def test_both_fill_and_one_exit_sells_everything(self):
+        h = self.harness(at_once=2)
+        h.jump()
+        for order in list(h.rec.placed):
+            h.done(order, "FullyFilled", order.qty, "88010")
+        self.assertEqual(h.st.position, D("0.0044"))
+        h.book(bid="88301", ask="88311")
+        self.assertEqual((h.last.purpose, h.last.qty), ("exit", D("0.0044")))
+        h.done(h.last, "FullyFilled", "0.0044", "88301")
+        self.assertEqual((h.st.position, h.engine.counts["rounds"]), (0, 1))
 
 
 class ExitTest(unittest.TestCase):

@@ -34,7 +34,7 @@ import aiohttp
 
 from ..chain import encode as E
 from ..chain.client import Blocked, PopdexHttp, RateLimited, RestError, RpcError
-from ..chain.orders import OrderSender, account_is_flat, kill, signed_position
+from ..chain.orders import ORDER_GAS_LIMIT, OrderSender, account_is_flat, kill, signed_position
 from ..chain.signer import AgentKey
 from ..config import Config
 from ..feeds.binance import BinanceFeed
@@ -54,7 +54,7 @@ log = logging.getLogger("live")
 RECEIPT_FIRST_S = 0.3
 RECEIPT_POLLS = 4
 GAS_REFRESH_S = 30.0
-WARM_CONNECTIONS = 4  # orders overlap: this many are kept open, so none waits for a new handshake
+WARM_CONNECTIONS = 6  # orders overlap: this many are kept open, so none waits for a new handshake
 STATUS_EVERY_S = 60.0
 FEED_DOWN_ALERT_S = 10.0
 MIN_RECONCILE_GAP_S = 1.0
@@ -185,6 +185,8 @@ def preflight(cfg: Config, live_flag: bool, confirm_account: str | None,
     print(f"  平仓：PopDEX 的报价回到平时的位置就平；最多拿 {x.hold_max_ms / 1000:g} 秒，或者亏 {x.stop_bp:g} bp，就按市价平")
     print(f"  每笔 {r.order_notional_usd:g} USD；每个品种最多 {r.pos_limit_usd:g}；合计最多 {r.gross_limit_usd:g}；"
           f"杠杆 {r.leverage}")
+    at_once = min(s.max_orders_at_once, int(r.pos_limit_usd // r.order_notional_usd))
+    print(f"  价格好得多的时候，同一个币同时最多发 {at_once} 单")
     print(f"  每日亏损上限 {r.daily_loss_limit_usd:g} {SETTLE_TOKEN}")
     if confirm_account is None:
         if ask is None:
@@ -499,6 +501,16 @@ class LiveRunner:
 
     # ---- setup ----
 
+    async def _order_gas(self) -> None:
+        """Try the gas fields of our orders on a noop first; what the chain refuses is not used."""
+        problem = await self.sender.try_order_gas()
+        price = self.sender.order_gas_price
+        self.journal.write({"type": "order_gas", "limit": ORDER_GAS_LIMIT, "price": price, "problem": problem})
+        if problem:
+            self.alert("order_gas", f"链不接受我们写的 gas 价格（{problem}），每张单改回写 0")
+        self.out(f"OK   每张单写的 gas：上限 {ORDER_GAS_LIMIT}，价格 {price}"
+                 + ("" if problem else "（刚发了一笔空交易试过，链接受，不收费）"))
+
     async def _settings(self) -> None:
         """One-way mode and the leverage (PROMPT 4.10), changed only when different, then read back."""
         mode = await self._position_mode()
@@ -616,7 +628,6 @@ class LiveRunner:
         sample = E.place_order_call(self.account, "e1x1-1", first.symbol_id, E.order_params(E.BUY, E.IOC),
                                     first.tick_size, first.min_qty)
         gas = await self.sender.prepare({"placeOrder": (E.ORDER_CONTRACT, sample)})
-        self.out(f"gas 上限：每张单 {gas['order_gas_limit']}，其他操作 {gas['gas_limit']}")
         self.journal.write({"type": "start", "network": cfg.account.network, "account": self.account,
                             "agent": self.key.address, "symbols": list(self.specs), "gas": gas,
                             "strategy": vars(cfg.strategy), "exits": vars(cfg.exits), "risk": vars(cfg.risk)})
@@ -624,6 +635,7 @@ class LiveRunner:
         if not flat:
             raise SetupError(f"账户在这些品种上还有 {len(positions)} 个仓位、{len(orders)} 个挂单。"
                              "先运行 kill 清空（python3 -m popdex_taker kill），再启动 live。")
+        await self._order_gas()
         await self._settings()
         overview = await self.http.rest(f"/api/v1/account/{self.account}/overview") or {}
         equity = usdt_equity(overview)

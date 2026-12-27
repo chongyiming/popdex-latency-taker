@@ -17,11 +17,12 @@ from . import encode as E
 from .client import PopdexHttp, RpcError, SendResult
 from .signer import AgentKey, TimestampNonce
 
-# The gas limit written in every order, entry or exit. Gas costs nothing here, but in the public
-# blocks orders with 21,000 or less stand in front of orders with a large limit that were signed at
-# the same moment. Ours used to say 100 million, more than a whole block's 40 million. 21,000 is
-# what 0x1986 writes (docs/RULES.md, section 6).
+# The gas fields written in every order, entry or exit. Gas costs nothing here (receipts say gasUsed 0
+# and effectiveGasPrice 0), but the price seems to decide who goes first: in the public blocks orders
+# with a price of 21,000 (0x1986 and dozens of others) mostly stand in front of orders with price 0
+# signed at the same moment. So ours say more than 21,000 (docs/RULES.md, section 6).
 ORDER_GAS_LIMIT = 21_000
+ORDER_GAS_PRICE = 1_000_000  # wei
 # The other calls (closeAllPositions, cancelAllOrders, settings) keep twice the node's estimate.
 FALLBACK_GAS_LIMIT = 300_000  # used only when the node cannot estimate
 MIN_GAS_LIMIT = 50_000
@@ -36,6 +37,7 @@ class OrderSender:
         self.chain_id = chain_id
         self.gas_price = 0
         self.gas_limit = FALLBACK_GAS_LIMIT
+        self.order_gas_price = ORDER_GAS_PRICE
         self.nonce = TimestampNonce()
         self._seq = itertools.count(1)
 
@@ -60,27 +62,49 @@ class OrderSender:
         return {"chain_id": chain_id, "gas_price": self.gas_price, "gas_estimates": estimates,
                 "gas_limit": self.gas_limit, "order_gas_limit": ORDER_GAS_LIMIT}
 
+    async def try_order_gas(self) -> str | None:
+        """Send one noop with the gas fields of our orders. If the chain does not take it, or would
+        charge for it, orders go back to gas price 0. Returns what was wrong, or None."""
+        result = await self._send_as_order(E.noop_call())
+        sent = result.ok or result.uncertain
+        receipt = await self.receipt(result.tx_hash) if sent else None
+        if not sent:
+            problem = f"{result.error_code} {result.error_message}"
+        elif receipt is None:
+            problem = "no receipt"
+        elif receipt.get("status") != "0x1":
+            problem = f"receipt status {receipt.get('status')}"
+        elif int(receipt.get("gasUsed") or "0x0", 16) * int(receipt.get("effectiveGasPrice") or "0x0", 16):
+            problem = "it costs gas"
+        else:
+            return None
+        self.order_gas_price = 0
+        return problem
+
     def client_oid(self, tag: str, symbol_id: int) -> str:
         """Unique and readable: tag + symbol id + ms time + sequence, e.g. e20000x1797782400123-7."""
         return f"{tag}{symbol_id}x{int(time.time() * 1000)}-{next(self._seq)}"
 
-    async def send(self, to: str, data: bytes, gas_limit: int | None = None) -> SendResult:
-        gas = self.gas_limit if gas_limit is None else gas_limit
+    async def send(self, to: str, data: bytes, gas_limit: int | None = None,
+                   gas_price: int | None = None) -> SendResult:
         nonce = self.nonce.next()
-        raw, tx_hash = self.key.sign_legacy(chain_id=self.chain_id, nonce=nonce, gas_price=self.gas_price,
-                                            gas=gas, to=to, data=data)
+        raw, tx_hash = self.key.sign_legacy(chain_id=self.chain_id, nonce=nonce, to=to, data=data,
+                                            gas_price=self.gas_price if gas_price is None else gas_price,
+                                            gas=self.gas_limit if gas_limit is None else gas_limit)
         result = await self.http.send_raw(raw)
         result.nonce = nonce
         if result.tx_hash is None:
             result.tx_hash = "0x" + tx_hash.hex()  # for lookups, also when the answer was lost
         return result
 
+    async def _send_as_order(self, data: bytes) -> SendResult:
+        return await self.send(E.ORDER_CONTRACT, data, ORDER_GAS_LIMIT, self.order_gas_price)
+
     async def place(self, symbol_id: int, client_oid: str, side: int, time_in_force: int, price: Decimal,
                     qty: Decimal, *, reduce_only: bool = False) -> SendResult:
         params = E.order_params(side, time_in_force, reduce_only=reduce_only)
-        return await self.send(E.ORDER_CONTRACT,
-                               E.place_order_call(self.account, client_oid, symbol_id, params, price, qty),
-                               ORDER_GAS_LIMIT)
+        return await self._send_as_order(
+            E.place_order_call(self.account, client_oid, symbol_id, params, price, qty))
 
     async def cancel(self, client_oid: str) -> SendResult:
         return await self.send(E.ORDER_CONTRACT, E.cancel_order_call(self.account, client_oid))

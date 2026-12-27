@@ -97,6 +97,8 @@ class FakePopdex:
         self.calls: list[str] = []  # names of the calls received, in order
         self.rpc_methods: Counter = Counter()  # JSON-RPC methods received
         self.gas_limits: dict[str, set[int]] = {}  # call name -> gas limits seen (agent transactions)
+        self.gas_prices: dict[str, set[int]] = {}  # call name -> gas prices seen (agent transactions)
+        self.max_gas_price: int | None = None  # tests: refuse transactions that write more
         self.rest_paths: Counter = Counter()  # REST paths received (the account ones)
         self.cold_after_s: float | None = None  # tests: a send after this long without one waits cold_delay_s
         self.cold_delay_s = 0.0
@@ -387,9 +389,12 @@ class FakePopdex:
                 raise ValueError(f"unknown sender {sender}")
             elif self.agents.get(self.agent.lower()) is None:
                 raise ValueError("agent not approved")
+            if self.max_gas_price is not None and _int(gas_price) > self.max_gas_price:
+                raise ValueError("gas price too high")
         logs = await self.execute("0x" + to.hex(), data)
         if raw[:1] != b"\x7f":
             self.gas_limits.setdefault(self.calls[-1], set()).add(_int(gas))
+            self.gas_prices.setdefault(self.calls[-1], set()).add(_int(gas_price))
         self.block += 1
         self.block_ts[self.block] = int(time.time() * 1000)
         failed = any(not event.succeeded for event in E.decode_order_events({"logs": logs}))

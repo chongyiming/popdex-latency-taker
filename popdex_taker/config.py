@@ -62,6 +62,7 @@ class StrategyConfig:
     entry_margin_bp: float = 10.0
     entry_margin_bp_by_symbol: dict[str, float] = field(default_factory=dict)
     resend_step_bp: float = 2.0
+    max_orders_at_once: int = 4
     max_feed_lag_ms: float = 100.0
     feed_silence_ms: float = 1000.0
     reconnect_warmup_s: float = 10.0
@@ -211,6 +212,8 @@ def validate(cfg: Config) -> None:
         problems.append("strategy entry margins must be above 0")
     if s.resend_step_bp <= 0:
         problems.append("strategy.resend_step_bp must be above 0")
+    if s.max_orders_at_once < 1:
+        problems.append("strategy.max_orders_at_once must be 1 or more")
     if e.hold_max_ms <= 0 or e.stop_bp <= 0 or e.exit_slip_bp < 0:
         problems.append("exits.hold_max_ms and stop_bp must be above 0, exit_slip_bp 0 or more")
     if s.ratio_sample_ms <= 0 or s.ratio_window_s <= 0:

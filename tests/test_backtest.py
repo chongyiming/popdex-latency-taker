@@ -96,9 +96,9 @@ class FillTest(unittest.TestCase):
         self.assertEqual(trade["pnl_usd"], SHORT_PNL)
 
     def test_sends_again_while_the_price_is_there(self):
-        """Up to the limit per symbol; what we bought is gone from the level."""
+        """Two at a time, up to the limit per symbol; what we bought is gone from the level."""
         c = combo(replay(market(stale_blocks=2, stale_size="0.003"), blocks=(1,), per_symbol=400.0), 1, "conservative")
-        self.assertEqual((c.moments["BTCUSDT"], c.entries["BTCUSDT"], c.filled["BTCUSDT"]), (1, 3, 2))
+        self.assertEqual((c.moments["BTCUSDT"], c.entries["BTCUSDT"], c.filled["BTCUSDT"]), (1, 5, 2))
         self.assertEqual([t["entry_qty"] for t in c.trades], [D("0.0030")])  # 0.0019 and the 0.0011 that was left
         self.assertGreater(c.trades[0]["pnl_usd"], LONG_PNL)
 

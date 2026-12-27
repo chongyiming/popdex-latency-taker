@@ -37,6 +37,7 @@ strategy:
   entry_margin_bp: 10         # 开仓门槛：比平时的中间价好 0.10% 才吃（来回手续费约 0.06%）
   entry_margin_bp_by_symbol: {}  # 单独调某个币，例如 {WLDUSDT: 12}
   resend_step_bp: 2           # 同一个区块里，限价又往前移了 0.02% 才再发一单
+  max_orders_at_once: 4       # 价格好得越多，一次发得越多（每多 0.02% 多一单），最多这么多单；还要看仓位上限够不够
   max_feed_lag_ms: 100        # 币安报价晚到超过这么久就不开仓
   feed_silence_ms: 1000       # 任何一路行情超过这么久没消息就不开仓
   reconnect_warmup_s: 10      # 重连后等待

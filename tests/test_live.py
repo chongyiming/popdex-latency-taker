@@ -176,6 +176,7 @@ class LiveTest(unittest.TestCase):
         self.assertEqual(key.address, self.key.address)
         self.assertEqual(list(specs), ["BTCUSDT"])
         self.assertIn("每日亏损上限 50", out.getvalue())
+        self.assertIn("同时最多发 1 单", out.getvalue())  # 200 USD an order, 200 a symbol
         with self.assertRaises(ToolError), contextlib.redirect_stdout(io.StringIO()):
             preflight(self.cfg, True, "0x" + "cd" * 20)
         self.assertEqual(self.pd.calls, [])  # nothing was sent
@@ -209,9 +210,13 @@ class LiveTest(unittest.TestCase):
         self.assertEqual(self.pd.positions.get("BTCUSDT", 0), 0)
         self.assertIn("cancelAllOrders", self.pd.calls)
         self.assertIn("closeAllPositions", self.pd.calls)
-        self.assertEqual(self.pd.gas_limits["placeOrder"], {21_000})  # entry and exit: it decides the place in the block
-        self.assertEqual(self.pd.gas_limits["closeAllPositions"], {180_000})  # the rest: twice the estimate, as before
-        self.assertIn("gas 上限：每张单 21000，其他操作 180000", "\n".join(self.lines))
+        # entry and exit alike; tried with a noop before anything else
+        self.assertEqual((self.pd.gas_limits["placeOrder"], self.pd.gas_prices["placeOrder"]), ({21_000}, {1_000_000}))
+        self.assertEqual((self.pd.calls[0], self.pd.gas_prices["noop"]), ("noop", {1_000_000}))
+        self.assertIn("每张单写的 gas：上限 21000，价格 1000000（刚发了一笔空交易试过", "\n".join(self.lines))
+        # the rest: twice the estimate and the node's price, as before
+        self.assertEqual((self.pd.gas_limits["closeAllPositions"], self.pd.gas_prices["closeAllPositions"]),
+                         ({180_000}, {0}))
 
         rows = self.rows()
         types = [r["type"] for r in rows]
@@ -242,6 +247,24 @@ class LiveTest(unittest.TestCase):
         self.assertIn("开仓单 1 笔（成交 1）", text)
         self.assertIn("开仓落块", text)
         self.assertEqual(json.loads(dumps(report))["landing"], report["landing"])  # the --out file
+
+    def test_orders_go_back_to_gas_price_0_when_the_chain_refuses_ours(self):
+        self.pd.max_gas_price = 0
+
+        async def scenario():
+            runner = self.runner()
+            task = asyncio.create_task(runner.run(handle_signals=False))
+            await wait_until(lambda: runner.engine.ready("BTCUSDT") and runner.health() is None, 15, "warm-up")
+            self.bn.set_quote("BTCUSDT", "88300", "88310")
+            await wait_until(lambda: runner.engine.counts["filled"] == 1, 10, "the entry to fill")
+            runner.request_stop("signal_SIGINT")
+            return await asyncio.wait_for(task, 20)
+
+        with self.assertLogs("live", "WARNING") as logs:
+            asyncio.run(scenario())
+        self.assertIn("链不接受我们写的 gas 价格（-32000 gas price too high）", "\n".join(logs.output))
+        self.assertEqual((self.pd.gas_limits["placeOrder"], self.pd.gas_prices["placeOrder"]), ({21_000}, {0}))
+        self.assertIn("每张单写的 gas：上限 21000，价格 0", "\n".join(self.lines))
 
     def test_a_fill_too_small_to_sell_is_closed_with_close_all_and_live_goes_on(self):
         async def scenario():
