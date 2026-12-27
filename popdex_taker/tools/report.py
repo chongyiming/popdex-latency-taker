@@ -197,6 +197,10 @@ def build_report(rows: list[dict]) -> dict:
     loop_lag = {"n": sum(x.get("n", 0) for x in lags), "over_10ms": sum(x.get("over_10ms", 0) for x in lags),
                 "over_50ms": sum(x.get("over_50ms", 0) for x in lags),
                 "max_ms": max(x.get("max_ms", 0) for x in lags)} if lags else None
+    told = [x for x in lags if "busy_10ms" in x]  # rows since 2026-12-27 say whether we were busy
+    if told:
+        busy = sum(x["busy_10ms"] for x in told)
+        loop_lag["busy_10ms"], loop_lag["woken_late_10ms"] = busy, sum(x["over_10ms"] for x in told) - busy
     bns = [s["bn"] for s in seen
            if isinstance(s.get("bn"), dict) and s["bn"].get("T") and s["bn"].get("E") and s["bn"].get("recv_us")]
     filled_chances = sum(1 for c in chances if any(map(_filled, c)))
@@ -290,6 +294,8 @@ def format_report(rep: dict, day: str, network: str | None = None) -> str:
     other = "testnet" if network == "mainnet" else "mainnet"
     lag_text = (f"整段 ≥10 ms {lag['over_10ms']} 次、≥50 ms {lag['over_50ms']} 次，最长 {lag['max_ms']:g} ms"
                 f"（每 10 ms 量一次，共 {lag['n']} 次）") if lag else "整段 —"
+    if lag and lag.get("busy_10ms", 0) + lag.get("woken_late_10ms", 0):
+        lag_text += f"；≥10 ms 里程序在忙 {lag['busy_10ms']} 次，机器没按时叫醒 {lag['woken_late_10ms']} 次"
     interval = (f"区块间隔 {land['block_ms']:g} ms" if land["block_ms"]
                 else f"区块间隔从日志估不出，按 {BLOCK_MS_FALLBACK:g} ms 算")
     rough = f"；其中 {land['rough']} 笔信号时的盘口太旧，估得粗" if land["rough"] else ""

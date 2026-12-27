@@ -51,16 +51,23 @@ class RecordConfig:
     stats_interval_s: float = 60.0
 
 
+# docs/RULES.md, section 5: why these
+SYMBOLS = (
+    "BTCUSDT ETHUSDT ENAUSDT WLDUSDT OPUSDT VVVUSDT TAOUSDT PENGUUSDT SUIUSDT ONDOUSDT MARSCOINUSDT "
+    "ZECUSDT DOGEUSDT ZROUSDT PONSUSDT BNBUSDT XMRUSDT APTUSDT POLUSDT ADAUSDT LITUSDT SOLUSDT ARBUSDT "
+    "LTCUSDT HYPEUSDT AAVEUSDT TRUMPUSDT XRPUSDT AVAXUSDT LINKUSDT kPEPEUSDT"
+).split()
+
+
 @dataclass
 class StrategyConfig:
-    symbols: list[str] = field(
-        default_factory=lambda: ["BTCUSDT", "ETHUSDT", "ENAUSDT", "WLDUSDT", "OPUSDT", "VVVUSDT", "TAOUSDT"]
-    )
+    symbols: list[str] = field(default_factory=lambda: list(SYMBOLS))
     ratio_window_s: float = 60.0
     ratio_sample_ms: int = 250
     ratio_min_samples: int = 120
     entry_margin_bp: float = 10.0
     entry_margin_bp_by_symbol: dict[str, float] = field(default_factory=dict)
+    min_gain_bp: float = 1.0
     resend_step_bp: float = 2.0
     max_orders_at_once: int = 4
     max_feed_lag_ms: float = 100.0
@@ -149,8 +156,10 @@ class Config:
     account: AccountConfig = field(default_factory=AccountConfig)
 
     def binance_symbol(self, popdex_symbol: str) -> str:
-        """Binance name of a PopDEX symbol (the same name unless symbol_map says otherwise)."""
-        return self.symbol_map.get(popdex_symbol, popdex_symbol)
+        """Binance name of a PopDEX symbol: symbol_map's, else the same one. A thousand of a coin is
+        written kPEPEUSDT on PopDEX and 1000PEPEUSDT on Binance."""
+        name = self.symbol_map.get(popdex_symbol, popdex_symbol)
+        return "1000" + name[1:] if name.startswith("k") else name
 
 
 class ConfigError(ValueError):
@@ -210,6 +219,8 @@ def validate(cfg: Config) -> None:
     problems: list[str] = []
     if s.entry_margin_bp <= 0 or any(v <= 0 for v in s.entry_margin_bp_by_symbol.values()):
         problems.append("strategy entry margins must be above 0")
+    if s.min_gain_bp < 0:
+        problems.append("strategy.min_gain_bp must be 0 or more")
     if s.resend_step_bp <= 0:
         problems.append("strategy.resend_step_bp must be above 0")
     if s.max_orders_at_once < 1:

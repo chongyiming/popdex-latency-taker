@@ -41,7 +41,7 @@ from ..feeds.binance import BinanceFeed
 from ..feeds.models import BinanceQuote, PopdexBook
 from ..feeds.popdex import PopdexPublicFeed
 from ..journal import Journal, utc_day
-from ..loop_lag import LoopLag
+from ..loop_lag import LoopLag, settle_memory
 from ..strategy.engine import TICK_MS, Engine
 from ..strategy.position import Order
 from ..strategy.signal import Book, Quote
@@ -114,6 +114,20 @@ def counts_text(c: dict) -> str:
             f"做完 {c.get('rounds', 0)} 轮，被拒 {c.get('rejects', 0)}")
 
 
+def lag_text(lag: dict) -> str:
+    """The stalls of one minute (loop_lag.py) for the status line."""
+    text = f"程序卡顿 ≥10 ms {lag['over_10ms']} 次（最长 {lag['max_ms']} ms"
+    if lag["over_10ms"]:
+        text += f"；{lag['busy_10ms']} 次是程序在忙，{lag['over_10ms'] - lag['busy_10ms']} 次是机器没按时叫醒"
+    return text + "）"
+
+
+def ready_text(ready: dict[str, bool]) -> str:
+    """How many coins have enough data, and which ones are still missing."""
+    missing = [s for s, ok in ready.items() if not ok]
+    return f"{len(ready) - len(missing)}/{len(ready)}" + (f"（还差 {','.join(missing)}）" if missing else "")
+
+
 def _one_way(mode: str) -> bool:
     return mode.lower().replace("-", "").replace("_", "") == "oneway"
 
@@ -179,14 +193,16 @@ def preflight(cfg: Config, live_flag: bool, confirm_account: str | None,
     r, s, x = cfg.risk, cfg.strategy, cfg.exits
     print(f"\n即将在 {cfg.account.network.upper()} 真实下单：")
     print(f"  账户 {account}（代理 {key.address}）")
-    print(f"  品种 {', '.join(specs)}")
+    print(f"  品种 {len(specs)} 个：{', '.join(specs)}")
     print(f"  开仓：能比 PopDEX 平时的中间价（按币安现价和最近 {s.ratio_window_s:g} 秒的比例算）好 {s.entry_margin_bp:g} bp 就吃单"
-          + (f"（单独设置 {s.entry_margin_bp_by_symbol}）" if s.entry_margin_bp_by_symbol else ""))
+          + (f"（单独设置 {s.entry_margin_bp_by_symbol}）" if s.entry_margin_bp_by_symbol else "")
+          + f"；平时价差宽的币要好得更多，扣掉价差和手续费至少还剩 {s.min_gain_bp:g} bp")
     print(f"  平仓：PopDEX 的报价回到平时的位置就平；最多拿 {x.hold_max_ms / 1000:g} 秒，或者亏 {x.stop_bp:g} bp，就按市价平")
     print(f"  每笔 {r.order_notional_usd:g} USD；每个品种最多 {r.pos_limit_usd:g}；合计最多 {r.gross_limit_usd:g}；"
           f"杠杆 {r.leverage}")
     at_once = min(s.max_orders_at_once, int(r.pos_limit_usd // r.order_notional_usd))
-    print(f"  价格好得多的时候，同一个币同时最多发 {at_once} 单")
+    print(f"  价格好得多的时候，同一个币同时最多发 {at_once} 单；全部币加起来同时最多 "
+          f"{int(r.gross_limit_usd // r.order_notional_usd)} 单")
     print(f"  每日亏损上限 {r.daily_loss_limit_usd:g} {SETTLE_TOKEN}")
     if confirm_account is None:
         if ask is None:
@@ -463,12 +479,11 @@ class LiveRunner:
             s = self.engine.status()
             c = s["counts"]
             lag = self.lag.take_period()
-            ready = ",".join(k for k, v in s["ready"].items() if v) or "无"
             log.info("状态：行情 %s；准备好的币 %s；%s；仓位 %s；"
-                     "今天盈亏 %s USDT；写入额度 %s；权重 %s；程序卡顿 ≥10 ms %d 次（最长 %s ms）%s",
-                     self.health() or "正常", ready, counts_text(c),
+                     "今天盈亏 %s USDT；写入额度 %s；权重 %s；%s%s",
+                     self.health() or "正常", ready_text(s["ready"]), counts_text(c),
                      s["positions"] or "无", s["day_pnl"], s["write_quota"], s["weight_used"],
-                     lag["over_10ms"], lag["max_ms"], f"；关掉的品种 {s['disabled']}" if s["disabled"] else "")
+                     lag_text(lag), f"；关掉的品种 {s['disabled']}" if s["disabled"] else "")
             self.journal.write({"type": "status", **s, "loop_lag": lag})
 
     async def _watch_loop(self) -> None:
@@ -520,13 +535,16 @@ class LiveRunner:
             if not _one_way(mode):
                 raise SetupError(f"持仓模式还是 {mode}，没改成单向")
         want = self.cfg.risk.leverage
-        for symbol, spec in self.specs.items():
-            have = await self._leverage(symbol)
+        before = {symbol: await self._leverage(symbol) for symbol in self.specs}
+        change = [symbol for symbol, have in before.items() if have != want]
+        if len(change) > 3:
+            self.out(f"有 {len(change)} 个币的杠杆还不是 {want}，正在一个一个改，每个约 1 秒……")
+        for symbol in change:
+            await self._setting_tx(f"{symbol} 杠杆 {before[symbol]} → {want}",
+                                   self.sender.set_leverage(self.ids[symbol], want))
+            have = await _read_until(lambda s=symbol: self._leverage(s), lambda value: value == want)
             if have != want:
-                await self._setting_tx(f"{symbol} 杠杆 {have} → {want}", self.sender.set_leverage(spec.symbol_id, want))
-                have = await _read_until(lambda s=symbol: self._leverage(s), lambda value: value == want)
-                if have != want:
-                    raise SetupError(f"{symbol} 杠杆还是 {have}，没改成 {want}")
+                raise SetupError(f"{symbol} 杠杆还是 {have}，没改成 {want}")
         self.out(f"OK   单向持仓；杠杆 {want}")
 
     async def _position_mode(self) -> str:
@@ -556,8 +574,9 @@ class LiveRunner:
             await asyncio.sleep(0.05)
 
     async def _kill_all(self) -> bool:
-        """cancelAllOrders + closeAllPositions for every traded symbol, then REST until flat."""
-        ids = list(self.ids.values())
+        """cancelAllOrders + closeAllPositions for every traded symbol (those we hold first), then
+        REST until flat."""
+        ids = [self.ids[s] for s in sorted(self.ids, key=lambda s: not self.engine.states[s].busy)]
         for attempt in range(1, KILL_ROUNDS + 1):
             await self.http.sleep_until_allowed()
             try:
@@ -577,7 +596,7 @@ class LiveRunner:
                 log.error("kill 后查不到仓位：%s", exc)
                 continue
             if flat:
-                self.out(f"✅ 已撤单全平，账户在 {', '.join(self.specs)} 上没有仓位和挂单（第 {attempt} 轮）")
+                self.out(f"✅ 已撤单全平，账户在这 {len(self.specs)} 个品种上没有仓位和挂单（第 {attempt} 轮）")
                 return True
             self.out(f"第 {attempt} 轮 kill 后还有 {len(positions)} 个仓位、{len(orders)} 个挂单，再来一轮")
         self.out("❌ 没清空！请马上到 PopDEX 网页手动平仓，或者再运行：python3 -m popdex_taker kill")
@@ -645,7 +664,7 @@ class LiveRunner:
         self.out(f"今天开始时 {SETTLE_TOKEN} 权益 {self.engine.risk.start_equity}，现在 {equity}，"
                  f"每日亏损上限 {cfg.risk.daily_loss_limit_usd:g} {SETTLE_TOKEN}")
         symbols = list(self.specs)
-        self.bn = BinanceFeed(cfg, symbols, self._on_quote, self._on_feed_event, **self.ws_options)
+        self.bn = BinanceFeed(cfg, symbols, self._on_quote, self._on_feed_event, newest_only=True, **self.ws_options)
         pd_options = {"app_ping_interval_s": 0.5, "max_silence_s": 5.0, **self.ws_options}
         self.pd = PopdexPublicFeed(cfg, symbols, ["books5"], self._on_book, None, self._on_feed_event,
                                    wallet=self.account, account_topics=["order", "position"],
@@ -655,6 +674,7 @@ class LiveRunner:
                  self.lag.run(self.feeds_stop)]
         if duration_s:
             loops.append(self._stop_after(duration_s))
+        settle_memory()
         tasks = [asyncio.create_task(c) for c in loops]
         self.out(f"开始运行（{cfg.account.network}）。先收 {cfg.strategy.ratio_min_samples * cfg.strategy.ratio_sample_ms / 1000:g}"
                  " 秒行情算比例，然后才会下单。Ctrl-C 或 kill -TERM <pid> 停止（会先撤单全平）。")

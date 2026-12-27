@@ -17,7 +17,8 @@ from popdex_taker.chain import encode as E
 from popdex_taker.chain.signer import AgentKey
 from popdex_taker.config import apply_network, load_config
 from popdex_taker.journal import Journal, read_journal, utc_day
-from popdex_taker.modes.live import LiveRunner, halt_path, preflight, start_equity, usdt_equity, write_halt
+from popdex_taker.modes.live import (LiveRunner, halt_path, lag_text, preflight, ready_text, start_equity,
+                                      usdt_equity, write_halt)
 from popdex_taker.symbols import parse_symbols
 from popdex_taker.tools.report import build_report, format_report, report_for_day
 from popdex_taker.tools.trading import ToolError
@@ -64,6 +65,18 @@ class PreflightTest(unittest.TestCase):
         halt_path(self.cfg).unlink()
         self.cfg.live.enabled = False
         self.assertIn("live.enabled", self.refused())
+
+
+class StatusLineTest(unittest.TestCase):
+    def test_stalls(self):
+        lag = {"n": 5700, "max_ms": 8.1, "over_10ms": 0, "over_50ms": 0, "busy_10ms": 0}
+        self.assertEqual(lag_text(lag), "程序卡顿 ≥10 ms 0 次（最长 8.1 ms）")
+        lag.update(max_ms=14.2, over_10ms=3, busy_10ms=1)
+        self.assertEqual(lag_text(lag), "程序卡顿 ≥10 ms 3 次（最长 14.2 ms；1 次是程序在忙，2 次是机器没按时叫醒）")
+
+    def test_coins_that_are_ready(self):
+        self.assertEqual(ready_text({"BTCUSDT": True, "ETHUSDT": True}), "2/2")
+        self.assertEqual(ready_text({"BTCUSDT": True, "ETHUSDT": False}), "1/2（还差 ETHUSDT）")
 
 
 class DayEquityTest(unittest.TestCase):
@@ -177,6 +190,8 @@ class LiveTest(unittest.TestCase):
         self.assertEqual(list(specs), ["BTCUSDT"])
         self.assertIn("每日亏损上限 50", out.getvalue())
         self.assertIn("同时最多发 1 单", out.getvalue())  # 200 USD an order, 200 a symbol
+        self.assertIn("品种 1 个：BTCUSDT", out.getvalue())
+        self.assertIn("全部币加起来同时最多 3 单", out.getvalue())  # 600 USD in all
         with self.assertRaises(ToolError), contextlib.redirect_stdout(io.StringIO()):
             preflight(self.cfg, True, "0x" + "cd" * 20)
         self.assertEqual(self.pd.calls, [])  # nothing was sent
@@ -315,6 +330,28 @@ class LiveTest(unittest.TestCase):
         with self.assertRaises(ToolError) as ctx, contextlib.redirect_stdout(io.StringIO()):
             preflight(self.cfg, True, self.account)
         self.assertIn("HALT", str(ctx.exception))
+
+    def test_the_coins_we_hold_are_closed_first(self):
+        self.specs = parse_symbols({"code": "200", "data": list(SYMBOLS.values())})
+        runner = self.runner()
+        runner.engine.states["ETHUSDT"].position = Decimal("0.5")
+        asked = []
+
+        async def fake_kill(sender, ids):
+            asked.append(ids)
+            return []
+
+        async def flat(*args, **kwargs):
+            return True, [], []
+
+        async def scenario():
+            runner.http = mock.AsyncMock()
+            return await runner._kill_all()
+
+        with mock.patch("popdex_taker.modes.live.kill", fake_kill), \
+                mock.patch("popdex_taker.modes.live.wait_flat", flat):
+            self.assertTrue(asyncio.run(scenario()))
+        self.assertEqual(asked, [[20001, 20000]])
 
     def test_refuses_to_start_when_not_flat(self):
         self.pd.positions["BTCUSDT"] = Decimal("0.01")

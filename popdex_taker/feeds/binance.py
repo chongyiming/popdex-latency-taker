@@ -42,8 +42,15 @@ def parse_message(raw: Any, recv_us: int) -> BinanceQuote | None:
     )
 
 
+def stream_of(raw: Any) -> Any:
+    """What tells the coins apart without reading the whole message: {"stream":"btcusdt of
+    {"stream":"btcusdt@bookTicker",... (anything else stays whole, so it is never left out)."""
+    return raw.partition("@")[0] if isinstance(raw, str) else raw
+
+
 class BinanceFeed:
-    """bookTicker for a list of PopDEX symbols (mapped to Binance names through the config)."""
+    """bookTicker for a list of PopDEX symbols (mapped to Binance names through the config).
+    newest_only: of the quotes that came in one go, hand over only the newest of each coin."""
 
     def __init__(
         self,
@@ -51,6 +58,8 @@ class BinanceFeed:
         popdex_symbols: list[str],
         on_quote: Callable[[BinanceQuote], None],
         on_event: EventHandler | None = None,
+        *,
+        newest_only: bool = False,
         **ws_options: Any,
     ) -> None:
         self.to_popdex = {cfg.binance_symbol(s): s for s in popdex_symbols}
@@ -60,6 +69,7 @@ class BinanceFeed:
             stream_url(cfg.endpoints.binance_ws, list(self.to_popdex)),
             self._on_message,
             on_event=on_event,
+            newest_by=stream_of if newest_only else None,
             use_system_proxy=cfg.endpoints.use_system_proxy,
             max_silence_s=30.0,
             **ws_options,

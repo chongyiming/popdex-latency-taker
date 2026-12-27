@@ -58,10 +58,15 @@ def run_async(cfg: Config, coro):
     return asyncio.run(coro)
 
 
+def _symbol(name: str) -> str:
+    """btcusdt -> BTCUSDT; kPEPEUSDT is really written like that."""
+    return name if name[:1] == "k" and name[1:].isupper() else name.upper()
+
+
 def _symbols(text: str | None) -> list[str] | None:
     if not text:
         return None
-    return [s.strip().upper() for s in text.split(",") if s.strip()]
+    return [_symbol(s.strip()) for s in text.split(",") if s.strip()]
 
 
 def _numbers(kind):
@@ -314,7 +319,7 @@ def _trading_command(cfg: Config, args: argparse.Namespace) -> int:
         if args.command == "check":
             from .tools.order_check import run_check
 
-            return run_async(cfg, run_check(cfg, args.symbol.upper(), args.yes))
+            return run_async(cfg, run_check(cfg, _symbol(args.symbol), args.yes))
 
         if args.command == "send-speed":
             from .tools.send_speed import run_send_speed

@@ -178,16 +178,19 @@ class EntryTest(unittest.TestCase):
         self.assertEqual((h.last.side, h.last.limit, h.last.reason), (BUY, D("87710"), "fair"))
 
     def test_a_wide_spread(self):
-        """In from the normal mid (88305), out at the normal bid (88159.5)."""
+        """In from the normal mid, out at the normal bid. Where the usual spread is 33 bp, 10 bp under
+        the mid would be a loss: it takes half that spread, both fees and 1 bp (16.5 + 6.4 + 1)."""
         h = Harness()
-        h.warm(bid="87860", ask="88150")  # PopDEX's usual spread is 33 bp, around Binance's mid
+        h.warm(bid="87860", ask="88150")  # around Binance's mid
         h.jump()
-        self.assertEqual((h.last.side, h.last.limit), (BUY, D("88216")))  # 17.6 bp under the mid
+        self.assertEqual(h.rec.placed, [])  # 17.6 bp under the normal mid of 88305
+        h.jump("88400", "88410")
+        self.assertEqual((h.last.side, h.last.limit), (BUY, D("88193")))  # 28.8 bp under 88405
         h.done(h.last, "FullyFilled", h.last.qty, "88150")
-        h.book(bid="88159", ask="88411")
+        h.book(bid="88258", ask="88511")
         self.assertEqual(len(h.rec.placed), 1)
-        h.book(bid="88160", ask="88411")
-        self.assertEqual((h.last.side, h.last.limit, h.last.reason), (SELL, D("88160"), "fair"))
+        h.book(bid="88259", ask="88511")  # the normal bid
+        self.assertEqual((h.last.side, h.last.limit, h.last.reason), (SELL, D("88259"), "fair"))
 
     def test_sent_again_while_the_price_is_there(self):
         h = Harness(max_pos_notional_usd=2000.0, max_gross_notional_usd=2000.0)
@@ -291,6 +294,13 @@ class SeveralAtOnceTest(unittest.TestCase):
                 self.assertEqual(self.limits(h), [D(x) for x in limits])
                 self.assertEqual(len({o.oid for o in h.rec.placed}), len(limits))
                 self.assertTrue(all(o.qty == D("0.0022") and o.purpose == "entry" for o in h.rec.placed))
+
+    def test_the_steps_start_where_a_wide_spread_puts_the_margin(self):
+        h = Harness(max_pos_notional_usd=2000.0, max_gross_notional_usd=2000.0)
+        h.cfg.strategy.max_orders_at_once = 4
+        h.warm(bid="87860", ask="88150")  # 23.9 bp are needed instead of 10
+        h.jump("88400", "88410")  # the ask of 88150 is 28.8 bp under
+        self.assertEqual(self.limits(h), [D("88193"), D("88176"), D("88158")])
 
     def test_shorts_step_the_other_way(self):
         h = self.harness(at_once=3)

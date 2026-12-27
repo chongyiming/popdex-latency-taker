@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from popdex_taker.__main__ import _symbols
 from popdex_taker.config import Config, ConfigError, apply_network, load_config
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +21,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(cfg.endpoints.binance_ws, "wss://fstream.binance.com/public/stream")
         self.assertEqual(cfg.endpoints.popdex_chain_id, 2184)
         self.assertEqual(cfg.strategy.symbols[:2], ["BTCUSDT", "ETHUSDT"])
+        self.assertEqual((len(cfg.strategy.symbols), len(set(cfg.strategy.symbols))), (31, 31))
         self.assertEqual((cfg.strategy.entry_margin_bp, cfg.strategy.ratio_window_s), (10.0, 60.0))
         self.assertEqual((cfg.exits.hold_max_ms, cfg.exits.stop_bp), (10_000, 25.0))
         self.assertFalse(cfg.live.enabled)
@@ -46,6 +48,7 @@ class ConfigTest(unittest.TestCase):
     def test_impossible_settings_are_rejected(self):
         for text, name in (("exits:\n  hold_max_ms: 0\n", "hold_max_ms"),
                            ("strategy:\n  resend_step_bp: 0\n", "resend_step_bp"),
+                           ("strategy:\n  min_gain_bp: -1\n", "min_gain_bp"),
                            ("strategy:\n  max_orders_at_once: 0\n", "max_orders_at_once"),
                            ("strategy:\n  entry_margin_bp_by_symbol: {ETHUSDT: 0}\n", "entry margins"),
                            ("strategy:\n  ratio_window_s: 20\n", "ratio_min_samples")):
@@ -64,12 +67,18 @@ class ConfigTest(unittest.TestCase):
 
     def test_per_symbol_margin_and_symbol_map(self):
         cfg = load_config(write_yaml(
-            "strategy:\n  entry_margin_bp_by_symbol: {ETHUSDT: 12}\nsymbol_map: {kPEPEUSDT: 1000PEPEUSDT}\n"
+            "strategy:\n  entry_margin_bp_by_symbol: {ETHUSDT: 12}\nsymbol_map: {NEWUSDT: NEW2USDT}\n"
         ))
         self.assertEqual(cfg.strategy.entry_margin_for("ETHUSDT"), 12.0)
         self.assertEqual(cfg.strategy.entry_margin_for("BTCUSDT"), 10.0)
-        self.assertEqual(cfg.binance_symbol("kPEPEUSDT"), "1000PEPEUSDT")
+        self.assertEqual(cfg.binance_symbol("NEWUSDT"), "NEW2USDT")
         self.assertEqual(cfg.binance_symbol("BTCUSDT"), "BTCUSDT")
+        self.assertEqual(cfg.binance_symbol("kPEPEUSDT"), "1000PEPEUSDT")  # known without a setting
+
+    def test_names_typed_on_the_command_line(self):
+        self.assertEqual(_symbols("btcusdt, kPEPEUSDT,ETHUSDT"), ["BTCUSDT", "kPEPEUSDT", "ETHUSDT"])
+        self.assertEqual(_symbols("kaitousdt"), ["KAITOUSDT"])
+        self.assertIsNone(_symbols(None))
 
     def test_network_sets_every_popdex_address(self):
         cfg = load_config(write_yaml("account:\n  network: testnet\n  address: '0x" + "ab" * 20 + "'\n"))

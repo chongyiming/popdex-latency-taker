@@ -18,14 +18,14 @@ from .client import PopdexHttp, RpcError, SendResult
 from .signer import AgentKey, TimestampNonce
 
 # The gas fields written in every order, entry or exit. Gas costs nothing here (receipts say gasUsed 0
-# and effectiveGasPrice 0), but the price seems to decide who goes first: in the public blocks orders
-# with a price of 21,000 (0x1986 and dozens of others) mostly stand in front of orders with price 0
-# signed at the same moment. So ours say more than 21,000 (docs/RULES.md, section 6).
+# and effectiveGasPrice 0), and neither number moves an order forward in its block: the orders stand
+# about as they arrived. The price is left from trying whether a high one helps (docs/RULES.md, section 6).
 ORDER_GAS_LIMIT = 21_000
 ORDER_GAS_PRICE = 1_000_000  # wei
 # The other calls (closeAllPositions, cancelAllOrders, settings) keep twice the node's estimate.
 FALLBACK_GAS_LIMIT = 300_000  # used only when the node cannot estimate
 MIN_GAS_LIMIT = 50_000
+KILL_AT_ONCE = 4  # kill(): symbols at a time, two calls each
 
 
 class OrderSender:
@@ -144,15 +144,21 @@ class OrderSender:
 
 
 async def kill(sender: OrderSender, symbol_ids: list[int]) -> list[tuple[str, int, SendResult | Exception]]:
-    """PROMPT 4.9: for every symbol, cancelAllOrders and closeAllPositions, all at once.
+    """PROMPT 4.9: for every symbol, cancelAllOrders and closeAllPositions, both at once.
     Within a block cancels run before regular orders, and closeAllPositions sends market
-    reduce-only orders, so one block is usually enough. Callers confirm with REST."""
-    jobs = []
-    for symbol_id in symbol_ids:
-        jobs.append(("cancelAllOrders", symbol_id, sender.cancel_all(symbol_id)))
-        jobs.append(("closeAllPositions", symbol_id, sender.close_all(symbol_id)))
-    results = await asyncio.gather(*(job for _, _, job in jobs), return_exceptions=True)
-    return [(name, symbol_id, result) for (name, symbol_id, _), result in zip(jobs, results)]
+    reduce-only orders, so one block is usually enough. Callers confirm with REST.
+
+    A few symbols at a time, in the order given: PopDEX also limits bursts, and an HTTP 429 here
+    would hold up the rest for its Retry-After."""
+    out = []
+    for i in range(0, len(symbol_ids), KILL_AT_ONCE):
+        jobs = []
+        for symbol_id in symbol_ids[i:i + KILL_AT_ONCE]:
+            jobs.append(("cancelAllOrders", symbol_id, sender.cancel_all(symbol_id)))
+            jobs.append(("closeAllPositions", symbol_id, sender.close_all(symbol_id)))
+        results = await asyncio.gather(*(job for _, _, job in jobs), return_exceptions=True)
+        out += [(name, symbol_id, result) for (name, symbol_id, _), result in zip(jobs, results)]
+    return out
 
 
 def _matches(row: dict, symbol_ids: dict[str, int] | None) -> bool:

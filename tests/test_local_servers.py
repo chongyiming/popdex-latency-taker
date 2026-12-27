@@ -120,6 +120,50 @@ class LocalServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(feed.last_block, 102)
         self.assertFalse(feed.ws.connected)
 
+    async def burst(self, texts, count, **options):
+        """All these messages arrive in one go; returns the quotes handed over, the feed, the events."""
+        async def handler(ws):
+            for text in texts:
+                await ws.send(text)
+            await ws.wait_closed()
+
+        async with serve(handler, "127.0.0.1", 0, compression=None) as server:
+            cfg = Config()
+            cfg.endpoints.binance_ws = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/public/stream"
+            quotes, events = [], []
+            feed = BinanceFeed(cfg, ["BTCUSDT", "ETHUSDT", "kPEPEUSDT"], quotes.append,
+                               on_event=lambda feed, event, fields: events.append((event, fields)), **options)
+            stop = asyncio.Event()
+            task = asyncio.create_task(feed.run(stop))
+            await wait_until(lambda: feed.ws.messages == len(texts) and len(quotes) >= count, 5)
+            await asyncio.sleep(0.05)
+            stop.set()
+            await asyncio.wait_for(task, 5)
+        return quotes, feed, events
+
+    async def test_of_quotes_that_come_in_one_go_only_the_newest_of_each_coin_count(self):
+        def quote(symbol, u):
+            data = dict(BINANCE_MSG["data"], s=symbol, u=u)
+            return json.dumps({"stream": f"{symbol.lower()}@bookTicker", "data": data}, separators=(",", ":"))
+
+        texts = [quote(s, u) for u in range(200) for s in ("BTCUSDT", "ETHUSDT", "1000PEPEUSDT")]
+        quotes, feed, _ = await self.burst(texts, 3, newest_only=True)
+        self.assertEqual(feed.ws.messages, 600)
+        last = {q.symbol: q.u for q in quotes}
+        self.assertEqual(last, {"BTCUSDT": 199, "ETHUSDT": 199, "1000PEPEUSDT": 199})
+        self.assertEqual(feed.to_popdex["1000PEPEUSDT"], "kPEPEUSDT")
+        self.assertLess(len(quotes), 100)  # the older ones are left out
+        quotes, _, _ = await self.burst(texts, 600)  # the recorder and the probe want them all
+        self.assertEqual(len(quotes), 600)
+
+        # what is no quote is not left out, and a broken message does not hold up the others
+        broken = '{"stream":"xrpusdt@bookTicker","data":{"e":"bookTicker","s":"XRPUSDT"}}'
+        quotes, feed, events = await self.burst([quote("BTCUSDT", 1), "hello", broken, quote("ETHUSDT", 2)], 2,
+                                                newest_only=True)
+        self.assertEqual([(q.symbol, q.u) for q in quotes], [("BTCUSDT", 1), ("ETHUSDT", 2)])
+        self.assertEqual(feed.ws.handler_errors, 2)
+        self.assertEqual([e for e, _ in events].count("handler_error"), 2)
+
     async def test_silent_connection_is_dropped_and_reopened(self):
         paths = []
 

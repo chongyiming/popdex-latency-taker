@@ -99,6 +99,13 @@ class ReportTest(unittest.TestCase):
         self.assertIn("{'1': 2, '2': 2}（区块间隔 114 ms；其中 1 笔信号时的盘口太旧，估得粗）", text)
         self.assertIn("各 k 的成交（成交/开仓单）：k=1 0/2，k=2 1/2", text)
 
+    def test_stalls_of_ours_and_of_the_machine(self):
+        new = {"type": "status", "loop_lag": {"n": 6000, "max_ms": 14.0, "over_10ms": 5, "over_50ms": 0, "busy_10ms": 2}}
+        rep = build_report(ROWS + [new])
+        self.assertEqual(rep["loop_lag"], {"n": 12300, "over_10ms": 8, "over_50ms": 1, "max_ms": 61.0,
+                                           "busy_10ms": 2, "woken_late_10ms": 3})  # the older rows cannot tell
+        self.assertIn("≥10 ms 里程序在忙 2 次，机器没按时叫醒 3 次", format_report(rep, "test"))
+
     def test_too_few_books_and_an_empty_log(self):
         rep = build_report(ROWS[:2])
         self.assertIsNone(rep["landing"]["block_ms"])

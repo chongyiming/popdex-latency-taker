@@ -8,7 +8,8 @@ it the same way with a clock of their own.
 The rule is modelled on PopDEX account 0x1986 (docs/RULES.md; it replaces PROMPT.md 3.2–3.7):
 
   entry  PopDEX's ask is entry_margin_bp under the mid price it normally has at Binance's
-         price now (or its bid as far over it): an IOC with exactly that limit, and one more
+         price now (or its bid as far over it; further where PopDEX's normal spread is wide, so
+         that min_gain_bp is left): an IOC with exactly that limit, and one more
          for every resend_step_bp the price is better still, with that much stricter a limit.
          Judged on every quote and every book without waiting for earlier orders, and sent
          again when a newer block still shows the price or the price has moved on
@@ -87,6 +88,8 @@ class Engine:
         self.states = {sym: SymbolState(spec, markouts=deque(maxlen=guard_n)) for sym, spec in specs.items()}
         self.entry_margin = {sym: Decimal(str(s.entry_margin_for(sym))) * BP for sym in specs}
         self.step = Decimal(str(s.resend_step_bp)) * BP
+        # what an entry has to be better than PopDEX's normal exit price: both fees and the least gain
+        self.least = (2 * Decimal(str(cfg.fees.taker_bp)) + Decimal(str(s.min_gain_bp))) * BP
         self.exit_slip = Decimal(str(cfg.exits.exit_slip_bp)) * BP
         self.stop_loss = Decimal(str(cfg.exits.stop_bp)) * BP
         self.fee_bp = Decimal(str(cfg.fees.taker_bp))
@@ -143,12 +146,19 @@ class Engine:
             self._exit(st, book, fair, now)
         if fair is None:
             return
+        margin = self._margin(symbol, fair)
         for side in (SELL, BUY):
-            sig = find_signal(side, book, fair.mid, self.entry_margin[symbol], st.spec.tick_size)
+            sig = find_signal(side, book, fair.mid, margin, st.spec.tick_size)
             if sig is not None and send_again(st.last_sent.get(side), sig, book, self.step):
                 if self._entry(st, sig, book, fair, now):
                     st.last_sent[side] = Sent(sig.limit, book.block)
-                    self._more_entries(st, side, book, fair, now)
+                    self._more_entries(st, side, book, fair, margin, now)
+
+    def _margin(self, symbol: str, fair: Fair) -> Decimal:
+        """How much better than PopDEX's normal mid an entry must be. We leave at its normal bid (a
+        short: ask), half its normal spread away from the mid: where that spread is wide, the
+        margin of the settings alone would not pay for the fees."""
+        return max(self.entry_margin[symbol], (fair.ask - fair.bid) / 2 / fair.mid + self.least)
 
     def _exit(self, st: SymbolState, book: Book, fair: Fair | None, now: int) -> None:
         if st.exit_open or now - st.last_exit_us < EXIT_GAP_MS * 1000 or not self.risk.can_send(now):
@@ -207,12 +217,11 @@ class Engine:
         self._send(st, ENTRY, sig, qty, book, fair, now)
         return True
 
-    def _more_entries(self, st: SymbolState, side: int, book: Book, fair: Fair, now: int) -> None:
+    def _more_entries(self, st: SymbolState, side: int, book: Book, fair: Fair, margin: Decimal, now: int) -> None:
         """The price is better than it has to be: more orders at the same moment, each with a limit
         one step stricter than the one before, as long as the price meets it and there is room."""
         for n in range(1, self.cfg.strategy.max_orders_at_once):
-            margin = self.entry_margin[st.symbol] + n * self.step
-            sig = find_signal(side, book, fair.mid, margin, st.spec.tick_size)
+            sig = find_signal(side, book, fair.mid, margin + n * self.step, st.spec.tick_size)
             if sig is None or not self._entry(st, sig, book, fair, now):
                 return
 

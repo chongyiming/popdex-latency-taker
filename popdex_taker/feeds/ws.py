@@ -30,6 +30,7 @@ class ReconnectingWS:
         *,
         on_open: OpenHandler | None = None,
         on_event: EventHandler | None = None,
+        newest_by: Callable[[Any], Any] | None = None,
         app_ping_text: str | None = None,
         app_ping_interval_s: float = 25.0,
         max_silence_s: float = 30.0,
@@ -44,6 +45,11 @@ class ReconnectingWS:
         self.on_message = on_message
         self.on_open = on_open
         self.on_event = on_event
+        # For prices: what came in one go is read one after the other without a break, hundreds of
+        # messages when the market moves. With newest_by (message -> key) only the newest message of
+        # each key is handled then; the older ones are out of date already and are left out.
+        self.newest_by = newest_by
+        self._waiting: dict[Any, tuple[Any, int]] = {}  # key -> its newest message, not handled yet
         self.app_ping_text = app_ping_text
         self.app_ping_interval_s = app_ping_interval_s
         self.max_silence_s = max_silence_s
@@ -127,20 +133,34 @@ class ReconnectingWS:
         ]
         if self.app_ping_text:
             helpers.append(asyncio.create_task(self._app_ping(ws)))
+        loop = asyncio.get_running_loop()
         try:
             async for message in ws:
                 recv_us = now_us()
                 self.last_msg_ns = mono_ns()
                 self.messages += 1
-                try:
-                    self.on_message(message, recv_us)
-                except Exception as exc:  # a bad message must not kill the connection
-                    self.handler_errors += 1
-                    if self.handler_errors <= 20 or self.handler_errors % 1000 == 0:
-                        self.emit("handler_error", error=repr(exc)[:300], count=self.handler_errors)
+                if self.newest_by is None:
+                    self._handle(message, recv_us)
+                    continue
+                if not self._waiting:
+                    loop.call_soon(self._handle_waiting)  # runs once everything that came has been read
+                self._waiting[self.newest_by(message)] = (message, recv_us)
         finally:
             for task in helpers:
                 task.cancel()
+
+    def _handle(self, message: Any, recv_us: int) -> None:
+        try:
+            self.on_message(message, recv_us)
+        except Exception as exc:  # a bad message must not kill the connection
+            self.handler_errors += 1
+            if self.handler_errors <= 20 or self.handler_errors % 1000 == 0:
+                self.emit("handler_error", error=repr(exc)[:300], count=self.handler_errors)
+
+    def _handle_waiting(self) -> None:
+        waiting, self._waiting = self._waiting, {}
+        for message, recv_us in waiting.values():
+            self._handle(message, recv_us)
 
     async def _close_on_stop(self, ws: ClientConnection, stop: asyncio.Event) -> None:
         await stop.wait()

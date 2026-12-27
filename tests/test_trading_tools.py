@@ -17,7 +17,7 @@ from threading import Thread
 
 from popdex_taker.chain import encode as E
 from popdex_taker.chain.client import Blocked, PopdexHttp, RateLimited, RpcError, rpc_sync
-from popdex_taker.chain.orders import OrderSender
+from popdex_taker.chain.orders import KILL_AT_ONCE, OrderSender, kill
 from popdex_taker.chain.signer import AgentKey
 from popdex_taker.config import apply_network, load_config
 from popdex_taker.tools import trading
@@ -131,6 +131,34 @@ class KillTest(FakeExchangeCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.fake.positions["BTCUSDT"], 0)
         self.assertEqual(sorted(self.fake.calls), ["cancelAllOrders"] * 2 + ["closeAllPositions"] * 2)
+
+    def test_many_symbols_go_a_few_at_a_time_in_order(self):
+        class Sender:
+            def __init__(self):
+                self.calls, self.open, self.most = [], 0, 0
+
+            async def call(self, name, symbol_id):
+                self.calls.append((name, symbol_id))
+                self.open += 1
+                self.most = max(self.most, self.open)
+                await asyncio.sleep(0.001)
+                self.open -= 1
+                if symbol_id == 2:
+                    raise RuntimeError("refused")  # one that fails does not hold up the others
+                return symbol_id
+
+            def cancel_all(self, symbol_id):
+                return self.call("cancelAllOrders", symbol_id)
+
+            def close_all(self, symbol_id):
+                return self.call("closeAllPositions", symbol_id)
+
+        sender = Sender()
+        results = asyncio.run(kill(sender, list(range(10))))
+        self.assertEqual(sender.most, 2 * KILL_AT_ONCE)
+        self.assertEqual([i for name, i in sender.calls if name == "closeAllPositions"], list(range(10)))
+        self.assertEqual([(name, i) for name, i, _ in results], sender.calls)
+        self.assertEqual([i for _, i, r in results if isinstance(r, Exception)], [2, 2])
 
     def test_all_symbols_uses_symbol_zero(self):
         self.fake.positions["ETHUSDT"] = Decimal("0.5")

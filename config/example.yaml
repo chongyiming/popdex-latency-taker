@@ -29,13 +29,17 @@ record:
 
 # ---- 策略：什么时候开仓（docs/RULES.md）----
 strategy:
-  # 只选"最近 31 天按我们的手续费算也稳定赚钱"的币（怎么选的见 docs/RULES.md）
-  symbols: [BTCUSDT, ETHUSDT, ENAUSDT, WLDUSDT, OPUSDT, VVVUSDT, TAOUSDT]
+  # 31 个：前 7 个是最稳的，后面 24 个是 0x1986 也在做、按我们的手续费算大致赚钱的（怎么选的见 docs/RULES.md 第 5 节）
+  symbols: [BTCUSDT, ETHUSDT, ENAUSDT, WLDUSDT, OPUSDT, VVVUSDT, TAOUSDT, PENGUUSDT,
+            SUIUSDT, ONDOUSDT, MARSCOINUSDT, ZECUSDT, DOGEUSDT, ZROUSDT, PONSUSDT, BNBUSDT,
+            XMRUSDT, APTUSDT, POLUSDT, ADAUSDT, LITUSDT, SOLUSDT, ARBUSDT, LTCUSDT,
+            HYPEUSDT, AAVEUSDT, TRUMPUSDT, XRPUSDT, AVAXUSDT, LINKUSDT, kPEPEUSDT]
   ratio_window_s: 60          # 用最近多少秒的数据算"PopDEX 平时比币安高多少"
   ratio_sample_ms: 250        # 采样间隔
   ratio_min_samples: 120      # 至少 30 秒数据才交易
   entry_margin_bp: 10         # 开仓门槛：比平时的中间价好 0.10% 才吃（来回手续费约 0.06%）
   entry_margin_bp_by_symbol: {}  # 单独调某个币，例如 {WLDUSDT: 12}
+  min_gain_bp: 1              # 平时价差宽的币，门槛自动提高：按平时的价平掉、扣完来回手续费，至少还剩 0.01%
   resend_step_bp: 2           # 同一个区块里，限价又往前移了 0.02% 才再发一单
   max_orders_at_once: 4       # 价格好得越多，一次发得越多（每多 0.02% 多一单），最多这么多单；还要看仓位上限够不够
   max_feed_lag_ms: 100        # 币安报价晚到超过这么久就不开仓
