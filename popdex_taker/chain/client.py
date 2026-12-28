@@ -149,7 +149,7 @@ class PopdexHttp:
             trace = aiohttp.TraceConfig()
             trace.on_connection_create_end.append(self._connection_opened)
             traces.append(trace)
-        connector = aiohttp.TCPConnector(limit=16, ttl_dns_cache=300, keepalive_timeout=60)
+        connector = aiohttp.TCPConnector(limit=32, ttl_dns_cache=300, keepalive_timeout=60)
         self._session = aiohttp.ClientSession(
             connector=connector,
             timeout=aiohttp.ClientTimeout(total=self.timeout_s),

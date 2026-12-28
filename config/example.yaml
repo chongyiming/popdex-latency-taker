@@ -42,7 +42,7 @@ strategy:
   min_gain_bp: 1              # 平时价差宽的币，门槛自动提高：按平时的价平掉、扣完来回手续费，至少还剩 0.01%
   resend_step_bp: 2           # 同一个区块里，限价又往前移了 0.02% 才再发一单
   max_orders_at_once: 4       # 价格好得越多，一次发得越多（每多 0.02% 多一单），最多这么多单；还要看仓位上限够不够
-  max_feed_lag_ms: 100        # 币安报价晚到超过这么久就不开仓
+  max_feed_lag_ms: 150        # 币安报价晚到超过这么久就不开仓（行情急的时候多半晚 80 到 110）
   feed_silence_ms: 1000       # 任何一路行情超过这么久没消息就不开仓
   reconnect_warmup_s: 10      # 重连后等待
 
@@ -56,7 +56,7 @@ exits:
 risk:
   order_notional_usd: 200     # 每笔金额：阶段 A 200 / B 1000 / C 最多 10000，由你改
   max_pos_notional_usd: null  # 不填 = 每笔 × 2（每个币每个方向；在途的单按会成交算）
-  max_gross_notional_usd: null # 不填 = 每笔 × 3（所有品种合计）
+  max_gross_notional_usd: null # 不填 = 每笔 × 3（所有品种合计）；用掉得越多，下一单越小，小于每笔的十分之一就不发
   leverage: 3
   daily_loss_limit_usd: null  # 开 live 前必须填；按子账户的 USDT 权益（余额 + 浮动盈亏）算，单位 USDT
   markout_guard_n: 30         # 自动关品种看最近几笔

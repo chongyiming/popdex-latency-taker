@@ -42,6 +42,7 @@ from ..feeds.models import BinanceQuote, PopdexBook
 from ..feeds.popdex import PopdexPublicFeed
 from ..journal import Journal, utc_day
 from ..loop_lag import LoopLag, settle_memory
+from ..risk import Risk
 from ..strategy.engine import TICK_MS, Engine
 from ..strategy.position import Order
 from ..strategy.signal import Book, Quote
@@ -55,7 +56,7 @@ RECEIPT_FIRST_S = 0.3
 RECEIPT_POLLS = 4
 RECEIPT_BUSY_WEIGHT = 300  # this much of the request budget used (1,200 in 60 s): the rest is for the orders
 GAS_REFRESH_S = 30.0
-WARM_CONNECTIONS = 6  # orders overlap: this many are kept open, so none waits for a new handshake
+WARM_CONNECTIONS = 10  # orders overlap: this many are kept open, so none waits for a new handshake
 STATUS_EVERY_S = 60.0
 FEED_DOWN_ALERT_S = 10.0
 MIN_RECONCILE_GAP_S = 1.0
@@ -201,9 +202,10 @@ def preflight(cfg: Config, live_flag: bool, confirm_account: str | None,
     print(f"  平仓：PopDEX 的报价回到平时的位置就平；最多拿 {x.hold_max_ms / 1000:g} 秒，或者亏 {x.stop_bp:g} bp，就按市价平")
     print(f"  每笔 {r.order_notional_usd:g} USD；每个品种最多 {r.pos_limit_usd:g}；合计最多 {r.gross_limit_usd:g}；"
           f"杠杆 {r.leverage}")
-    at_once = min(s.max_orders_at_once, int(r.pos_limit_usd // r.order_notional_usd))
-    print(f"  价格好得多的时候，同一个币同时最多发 {at_once} 单；全部币加起来同时最多 "
-          f"{int(r.gross_limit_usd // r.order_notional_usd)} 单")
+    one, every = Risk(cfg).sizes(one_symbol=True), Risk(cfg).sizes(one_symbol=False)
+    print(f"  价格好得多的时候，同一个币同时最多发 {min(s.max_orders_at_once, len(one))} 单；"
+          f"全部币加起来同时最多 {len(every)} 单")
+    print(f"  额度用掉得越多，下一单越小：{'、'.join(f'{usd:.0f}' for usd in every[:4])}{'……' if len(every) > 4 else ''}")
     print(f"  每日亏损上限 {r.daily_loss_limit_usd:g} {SETTLE_TOKEN}")
     if confirm_account is None:
         if ask is None:

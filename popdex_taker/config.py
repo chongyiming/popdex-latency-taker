@@ -70,7 +70,7 @@ class StrategyConfig:
     min_gain_bp: float = 1.0
     resend_step_bp: float = 2.0
     max_orders_at_once: int = 4
-    max_feed_lag_ms: float = 100.0
+    max_feed_lag_ms: float = 150.0
     feed_silence_ms: float = 1000.0
     reconnect_warmup_s: float = 10.0
 

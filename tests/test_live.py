@@ -212,7 +212,8 @@ class LiveTest(unittest.TestCase):
         self.assertIn("每日亏损上限 50", out.getvalue())
         self.assertIn("同时最多发 1 单", out.getvalue())  # 200 USD an order, 200 a symbol
         self.assertIn("品种 1 个：BTCUSDT", out.getvalue())
-        self.assertIn("全部币加起来同时最多 3 单", out.getvalue())  # 600 USD in all
+        self.assertIn("全部币加起来同时最多 6 单", out.getvalue())  # 600 USD in all
+        self.assertIn("下一单越小：200、133、89、59……", out.getvalue())
         with self.assertRaises(ToolError), contextlib.redirect_stdout(io.StringIO()):
             preflight(self.cfg, True, "0x" + "cd" * 20)
         self.assertEqual(self.pd.calls, [])  # nothing was sent

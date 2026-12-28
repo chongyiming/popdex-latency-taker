@@ -4,6 +4,7 @@ stops. No network: orders go to a recorder, pushes are made here."""
 
 import itertools
 import unittest
+from dataclasses import replace
 from decimal import Decimal as D
 
 from popdex_taker.chain.client import RateLimited, SendResult
@@ -224,13 +225,15 @@ class EntryTest(unittest.TestCase):
         self.assertEqual(len(h.rec.placed), 2)  # nothing left
         self.assertEqual(h.rec.of("signal")[-1]["decision"], "size")
         h.done(first, "Cancelled")  # got nothing: its room is free again
+        self.assertEqual(h.last.qty, D("0.0018"))  # 158.8 USD at once: 106 of the 600 in all are taken
         h.advance(110)
         h.book()
-        self.assertEqual(len(h.rec.placed), 3)
+        self.assertEqual((len(h.rec.placed), h.last.qty), (4, D("0.0004")))  # and the 35.3 the coin has left
+        self.assertLessEqual(sum(o.qty * o.limit for o in h.rec.placed[1:]), 300)
 
     def test_filters_say_why_they_skipped(self):
         cases = {
-            "lag": lambda h: h.quote("88300", "88310", lag_ms=150),
+            "lag": lambda h: h.quote("88300", "88310", lag_ms=151),
             "thin": lambda h: (h.book(size="0.0001"), h.jump()),  # 8.80 USDT: too small to sell again
             "crossed": lambda h: (h.book(bid="88020", ask="88010"), h.jump()),
             "warmup": lambda h: (setattr(h, "health", "warmup"), h.jump()),
@@ -287,13 +290,15 @@ class SeveralAtOnceTest(unittest.TestCase):
             ("88135", "88145"): ["88051", "88034", "88016"],  # 14.8 bp
             ("88300", "88310"): ["88216", "88199", "88181", "88163"],  # 33 bp: four at most
         }
+        sizes = [D("0.0022"), D("0.0020"), D("0.0018"), D("0.0016")]  # 200 USD, then less and less of the 2000 is free
         for (bid, ask), limits in cases.items():
             with self.subTest(bid):
                 h = self.harness()
                 h.jump(bid, ask)
                 self.assertEqual(self.limits(h), [D(x) for x in limits])
                 self.assertEqual(len({o.oid for o in h.rec.placed}), len(limits))
-                self.assertTrue(all(o.qty == D("0.0022") and o.purpose == "entry" for o in h.rec.placed))
+                self.assertEqual([o.qty for o in h.rec.placed], sizes[:len(limits)])
+                self.assertEqual({o.purpose for o in h.rec.placed}, {"entry"})
 
     def test_the_steps_start_where_a_wide_spread_puts_the_margin(self):
         h = Harness(max_pos_notional_usd=2000.0, max_gross_notional_usd=2000.0)
@@ -311,8 +316,8 @@ class SeveralAtOnceTest(unittest.TestCase):
     def test_the_position_limit_still_holds(self):
         h = self.harness(max_pos_notional_usd=400.0)  # twice the order size, as in the example config
         h.jump()
-        self.assertEqual(self.limits(h), [D("88216"), D("88199")])
-        self.assertEqual(h.rec.of("signal")[-1]["decision"], "size")  # there was no room for a third
+        self.assertEqual(self.limits(h), [D("88216"), D("88199"), D("88181")])  # the third only gets what is left
+        self.assertEqual(h.rec.of("signal")[-1]["decision"], "size")  # there was no room for a fourth
         self.assertLessEqual(sum(o.qty * o.limit for o in h.rec.placed), 400)
 
     def test_the_rate_limit_still_holds(self):
@@ -337,11 +342,35 @@ class SeveralAtOnceTest(unittest.TestCase):
         h.jump()
         for order in list(h.rec.placed):
             h.done(order, "FullyFilled", order.qty, "88010")
-        self.assertEqual(h.st.position, D("0.0044"))
+        self.assertEqual(h.st.position, D("0.0042"))
         h.book(bid="88301", ask="88311")
-        self.assertEqual((h.last.purpose, h.last.qty), ("exit", D("0.0044")))
-        h.done(h.last, "FullyFilled", "0.0044", "88301")
+        self.assertEqual((h.last.purpose, h.last.qty), ("exit", D("0.0042")))
+        h.done(h.last, "FullyFilled", "0.0042", "88301")
         self.assertEqual((h.st.position, h.engine.counts["rounds"]), (0, 1))
+
+
+class ManyCoinsTest(unittest.TestCase):
+    def test_the_first_orders_leave_room_for_the_other_coins(self):
+        h = Harness(order_notional_usd=500.0, max_pos_notional_usd=1500.0, max_gross_notional_usd=2000.0)
+        coins = [f"C{i}USDT" for i in range(6)]  # all like BTC
+        h.cfg.strategy.symbols = coins
+        h.engine = Engine(h.cfg, {c: replace(BTC, symbol=c, symbol_id=20100 + i) for i, c in enumerate(coins)}, h.rec,
+                          clock=lambda: h.t, health=lambda: None)
+
+        def quotes(bid, ask):
+            for c in coins:
+                h.engine.on_quote(c, Quote(D(bid), D(ask), h.t // 1000, h.t // 1000, h.t))
+
+        for c in coins:
+            h.engine.on_book(c, Book([(D("88000"), D(1))], [(D("88010"), D(1))], 100, h.t // 1000, h.t))
+        for _ in range(200):
+            quotes("88000", "88010")
+            h.engine.tick()
+            h.advance(250)
+        quotes("88300", "88310")
+        self.assertEqual([o.symbol for o in h.rec.placed], coins)  # at 500 each, four would have taken it all
+        self.assertEqual([round(o.qty * o.limit) for o in h.rec.placed], [494, 371, 282, 212, 159, 115])
+        self.assertLess(sum(o.qty * o.limit for o in h.rec.placed), 2000)
 
 
 class ExitTest(unittest.TestCase):
@@ -475,14 +504,14 @@ class ExitTest(unittest.TestCase):
         self.assertIsNone(h.st.closing)
 
     def test_the_next_order_goes_as_soon_as_an_earlier_one_has_ended(self):
-        h = Harness()
+        h = Harness(max_pos_notional_usd=300.0)
         h.warm()
         h.jump()
         first = h.last
         for _ in range(2):  # two more blocks still show the old price
             h.advance(110)
             h.book()
-        self.assertEqual(len(h.rec.placed), 2)  # two orders of 200 fill the 400 a coin may have
+        self.assertEqual(len(h.rec.placed), 2)  # an order of 200 and what is left of the 300 a coin may have
         self.assertEqual(h.rec.of("signal")[-1]["decision"], "size")
         h.done(first, "Cancelled")
         self.assertEqual((len(h.rec.placed), h.last.purpose), (3, "entry"))
