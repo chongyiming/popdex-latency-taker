@@ -1,8 +1,7 @@
 """Risk limits (PROMPT.md section 4) that do not belong to one symbol.
 
 - size: per order, per symbol (2×, a resend may fill too) and gross (3×); open entry
-  orders count as fully filled until their result is known (3.5). The more of the gross limit
-  is taken, the smaller the next order (allowance)
+  orders count as fully filled until their result is known (3.5)
 - at most max_entries_per_min new entries per minute
 - more than reject_limit rejects in reject_window_s: stop
 - X-RateLimit-WriteQuota below write_quota_reserve: exits only; quota used up (-32001/-32002):
@@ -110,11 +109,9 @@ class Risk:
         return None
 
     def allowance(self, used_symbol: Decimal, used_total: Decimal) -> Decimal:
-        """USD a new entry order may use, 0 for none: the per-order size times the part of the gross
-        limit that is still free (500 an order and 2000 in all: 500, 375, 281, ...), cut to what the
-        symbol limit has left. With full-size orders the first four took all the room, and when many
-        coins moved at once the others got nothing until those four had their results."""
-        usd = min(self.order_usd * (self.gross_usd - used_total) / self.gross_usd, self.symbol_usd - used_symbol)
+        """USD a new entry order may use, 0 for none: the per-order size, cut to what the symbol and
+        gross limits have left."""
+        usd = min(self.order_usd, self.symbol_usd - used_symbol, self.gross_usd - used_total)
         return usd if usd >= self.order_usd * SMALLEST_ORDER else ZERO
 
     def sizes(self, one_symbol: bool) -> list[Decimal]:

@@ -205,7 +205,7 @@ def preflight(cfg: Config, live_flag: bool, confirm_account: str | None,
     one, every = Risk(cfg).sizes(one_symbol=True), Risk(cfg).sizes(one_symbol=False)
     print(f"  价格好得多的时候，同一个币同时最多发 {min(s.max_orders_at_once, len(one))} 单；"
           f"全部币加起来同时最多 {len(every)} 单")
-    print(f"  额度用掉得越多，下一单越小：{'、'.join(f'{usd:.0f}' for usd in every[:4])}{'……' if len(every) > 4 else ''}")
+    print(f"  每单一样大，额度快用完时才会小一点：{'、'.join(f'{usd:.0f}' for usd in every[:4])}{'……' if len(every) > 4 else ''}")
     print(f"  每日亏损上限 {r.daily_loss_limit_usd:g} {SETTLE_TOKEN}")
     if confirm_account is None:
         if ask is None:

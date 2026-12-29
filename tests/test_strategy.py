@@ -149,18 +149,22 @@ class RiskTest(unittest.TestCase):
     def test_allowance_uses_the_three_limits(self):
         self.assertEqual(self.risk.allowance(D(0), D(0)), D(200))
         self.assertEqual(self.risk.allowance(D(300), D(300)), D(100))  # symbol limit 400
-        self.assertEqual(self.risk.allowance(D(0), D(450)), D(50))  # a quarter of the 600 in all is free
-        self.assertEqual(self.risk.allowance(D(0), D(550)), D(0))  # 16.7: not worth an order
+        self.assertEqual(self.risk.allowance(D(0), D(350)), D(200))  # 250 of the 600 in all are free: a full order
+        self.assertEqual(self.risk.allowance(D(0), D(550)), D(50))
+        self.assertEqual(self.risk.allowance(D(0), D(585)), D(0))  # 15: not worth an order
         self.assertEqual(self.risk.allowance(D(500), D(500)), D(0))
 
-    def test_orders_get_smaller_as_the_room_in_all_goes(self):
-        self.cfg.risk.order_notional_usd, self.cfg.risk.max_pos_notional_usd = 500.0, 1500.0
+    def test_every_order_has_the_full_size_while_there_is_room(self):
         self.cfg.risk.max_gross_notional_usd = 2000.0
-        risk = Risk(self.cfg)
-        self.assertEqual([round(x) for x in risk.sizes(one_symbol=False)], [500, 375, 281, 211, 158, 119, 89, 67, 50])
-        self.assertLess(sum(risk.sizes(one_symbol=False)), 2000)
-        one = risk.sizes(one_symbol=True)
-        self.assertEqual(([round(x) for x in one], sum(one)), ([500, 375, 281, 211, 133], 1500))
+        cases = {  # order, per symbol: the sizes on one symbol, and on several symbols
+            (300.0, 300.0): ([300], [300] * 6 + [200]),
+            (200.0, 200.0): ([200], [200] * 10),
+            (500.0, 1500.0): ([500] * 3, [500] * 4),
+        }
+        for (self.cfg.risk.order_notional_usd, self.cfg.risk.max_pos_notional_usd), sizes in cases.items():
+            with self.subTest(sizes):
+                risk = Risk(self.cfg)
+                self.assertEqual((risk.sizes(one_symbol=True), risk.sizes(one_symbol=False)), sizes)
 
     def test_rejects_entry_rate_and_quota(self):
         for i in range(10):
